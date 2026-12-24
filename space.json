@@ -1,0 +1,8 @@
+{
+  "description": "可交互、可保存、持续演化的文明模拟：居民有性格、关系、职业与财产，部落拥有领土与聚落、自主外交结盟联姻、商队贸易、冲突议和、文化传播融合，并经受干旱洪水寒潮火灾疾病；造物主可观察并干预。",
+  "entry": "client/dist/index.html",
+  "name": "口袋文明",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "kou-dai-wen-ming"
+}
