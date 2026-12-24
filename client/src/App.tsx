@@ -156,6 +156,12 @@ export function App() {
             <span className="hidden sm:inline">气候 <b className="text-[var(--text)]">
               {state.climate > 0.25 ? "温暖期" : state.climate < -0.25 ? "寒冷期" : "温和"}</b></span>
             <span className="hidden sm:inline">种子 {state.seed}</span>
+            <span>{state.offlineEnabled
+              ? <>自动演化 <b className="text-[var(--teal)]">进行中</b>
+                  {state.lastAutoAt
+                    ? ` · 上次${new Date(state.lastAutoAt).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}推进${state.lastAutoSeasons < 4 ? `${state.lastAutoSeasons}季` : `${(state.lastAutoSeasons / 4).toFixed(state.lastAutoSeasons % 4 ? 1 : 0)}年`}`
+                    : " · 每小时约1年"}</>
+              : <>自动演化 <b className="text-red-300">已暂停</b></>}</span>
           </div>
           <div className="ml-auto flex items-center gap-1.5">
             <button type="button" aria-label={playing ? "暂停时间" : "播放时间"}
@@ -1468,8 +1474,19 @@ function WorldPanel({ data, state, onNew, onSwitch, onDeleteWorld, onSnapshot, o
       <section>
         <h2 className="font-display text-xl font-black">世界与存档</h2>
         <label className="mt-3 flex items-center justify-between gap-3 rounded-2xl border border-[var(--border)] p-3 text-sm">
-          <span>离线 / 每日后台演化
-            <span className="block text-xs text-[var(--dim)]">关闭空间后世界继续发展，回来时收到简报</span>
+          <span>离线 / 后台自动演化
+            <span className="block text-xs text-[var(--dim)]">
+              每小时后台推进约1年（每15分钟1季）；重新打开时按离开时长补算并生成简报。暂停期间不累积。
+            </span>
+            <span className="mt-1 block text-xs">
+              {state.offlineEnabled
+                ? state.lastAutoAt
+                  ? <>上次自动演化：{new Date(state.lastAutoAt).toLocaleString("zh-CN")}，
+                      推进了{state.lastAutoSeasons < 4 ? `${state.lastAutoSeasons}个季节` : `${(state.lastAutoSeasons / 4).toFixed(state.lastAutoSeasons % 4 ? 1 : 0)}年`}
+                      {state.lastAutoLabel ? `（${state.lastAutoLabel}）` : ""}</>
+                  : "自动演化已开启，世界会在你离开后继续生长。"
+                : "自动演化已暂停：世界将停在当前年份等你回来。"}
+            </span>
           </span>
           <input type="checkbox" aria-label="离线演化开关" checked={state.offlineEnabled}
             onChange={(e) => onOffline(e.target.checked)} className="h-6 w-6 shrink-0 accent-[#f2c14e]" />
@@ -1536,11 +1553,15 @@ function WorldPanel({ data, state, onNew, onSwitch, onDeleteWorld, onSnapshot, o
               <input aria-label="初始人口" value={population} {...FIELDS.newWorld.population}
                 onChange={(e) => setPopulation(Number(e.target.value))} className={`${inputCls} mt-1`} />
             </label>
-            <label className="text-xs text-[var(--dim)]">原始文明数
+            <label className="text-xs text-[var(--dim)]">原始文明数（1–32）
               <input aria-label="原始文明数" value={civCount} {...FIELDS.newWorld.civCount}
                 onChange={(e) => setCivCount(Number(e.target.value))} className={`${inputCls} mt-1`} />
             </label>
           </div>
+          <p className="text-xs text-[var(--dim)]">
+            文明越多，每个文明分到的人口越少，建议同时调高初始人口。创世之后，部落分裂、迁徙与独立
+            还会自然诞生更多文明——总数不受创世数量限制。
+          </p>
           {formError && <p className="text-sm text-red-300" role="alert">{formError}</p>}
           <button type="button" aria-label="创建新世界"
             onClick={() => {
@@ -1550,7 +1571,7 @@ function WorldPanel({ data, state, onNew, onSwitch, onDeleteWorld, onSnapshot, o
                 name: name.trim(),
                 seed: seed.trim() || `seed-${Math.floor(Math.random() * 900000 + 100000)}`,
                 population: Math.max(100, Math.min(20000, population || 1000)),
-                civCount: Math.max(1, Math.min(8, civCount || 3)),
+                civCount: Math.max(1, Math.min(32, civCount || 3)),
               });
             }}
             className="w-full rounded-xl bg-[var(--accent)] py-2.5 font-bold text-[var(--on-accent)]">

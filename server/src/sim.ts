@@ -283,6 +283,12 @@ export interface WorldState {
   ruins: Ruin[]; creatures: { id: number; name: string; x: number; y: number; kind: string }[];
   discoveries: string[];
   offlineEnabled: boolean; lastSeenAt: number; briefing: string | null;
+  // auto-evolution watermark: real time up to which background/offline
+  // advancement has been accounted for. Hourly job, daily job and the
+  // reopen catch-up all advance from this single line, so no stretch of
+  // real time is ever simulated twice. Migrated in place for old saves.
+  lastAdvancedAt: number; lastAutoAt: number | null;
+  lastAutoSeasons: number; lastAutoLabel: string | null;
   nextId: number; climate: number; // -1 cold .. 1 warm drift
   creatorMyth: number; // how developed creator legends are 0..100
   // resident layer (added in v2; older saves are migrated in place)
@@ -331,7 +337,7 @@ const RELIGIONS = ["太阳崇拜", "祖先之灵", "海神信仰", "大地母神
 const GOVS = ["长老议会", "酋长制", "君主制", "城邦民主", "神权统治", "议会共和", "贤者治国", "星舰议会"];
 const LANGUAGES = ["古岚语", "潮汐语", "岩刻语", "风吟语", "星图语", "河洛语", "霜原语", "焰心语"];
 const CIV_COLORS = ["#e4572e", "#2ea86b", "#7c5cd6", "#e0a100", "#2e9be4", "#d64f8a", "#4fc3a1", "#b5651d", "#5b8def", "#a3c614"];
-const CIV_SYMBOLS = ["☀", "☾", "✦", "♜", "⚓", "❀", "▲", "◆", "♞", "☄"];
+const CIV_SYMBOLS = ["☀", "☾", "✦", "♜", "⚓", "❀", "▲", "◆", "♞", "☄", "✿", "⚑", "♟", "✚", "☘", "⚙", "♛", "♝", "✪", "☸"];
 const RESOURCE_KINDS = ["铁矿", "金矿", "沃土", "渔场", "宝石", "香料", "温泉", "巨木林"];
 
 function personName(r: Rng) { return r.pick(SYL) + r.pick(SYL) + (r.chance(0.4) ? r.pick(SYL) : ""); }
@@ -454,12 +460,18 @@ function makeCiv(s: WorldState, r: Rng, pop: number, at?: { x: number; y: number
   const idx = s.civs.length;
   const civ: Civ = {
     id: s.nextId++, name: civName(r, parent ? eraOf(parent.tech) : 0),
-    color: CIV_COLORS[idx % CIV_COLORS.length] as string,
+    // palette first, then golden-angle hues so the 9th, 20th, 40th
+    // civilization still gets its own recognisable colour
+    color: idx < CIV_COLORS.length
+      ? CIV_COLORS[idx] as string
+      : `hsl(${Math.round((idx * 137.5) % 360)} 62% 52%)`,
     symbol: CIV_SYMBOLS[idx % CIV_SYMBOLS.length] as string,
     x: pos.x, y: pos.y, pop, food: pop * 1.6, wealth: pop * 0.4,
     tech: parent ? parent.tech * 0.85 : r.range(0, 3),
     stability: r.range(55, 80), military: pop * 0.08, culture: r.range(5, 20),
-    faith: r.range(10, 30), language: r.pick(LANGUAGES), religion: r.pick(RELIGIONS),
+    faith: r.range(10, 30),
+    language: idx < LANGUAGES.length ? r.pick(LANGUAGES) : `${r.pick(SYL)}${r.pick(SYL)}语`,
+    religion: r.pick(RELIGIONS),
     government: r.pick(GOVS.slice(0, 3)), traits: [r.pick(TRAITS), r.pick(TRAITS)],
     leaderId: 0, cities: [], inventions: parent ? [...parent.inventions] : [],
     alive: true, foundedYear: s.year, diedYear: null, peakPop: pop,
@@ -501,6 +513,7 @@ export function createWorld(name: string, seed: string, population: number, civC
     civs: [], people: [], events: [], relations: {}, history: [], godLog: [],
     ruins: [], creatures: [], discoveries: [],
     offlineEnabled: true, lastSeenAt: Date.now(), briefing: null,
+    lastAdvancedAt: Date.now(), lastAutoAt: null, lastAutoSeasons: 0, lastAutoLabel: null,
     nextId: 1, climate: 0, creatorMyth: 4,
     residents: [], tribes: [], nodes: [], deadResidents: [], seasonCount: 0,
     figures: [], socialVersion: 0,
@@ -521,11 +534,17 @@ export function createWorld(name: string, seed: string, population: number, civC
   const shares: number[] = [];
   let total = 0;
   for (let i = 0; i < civCount; i++) { const v = r.range(0.7, 1.3); shares.push(v); total += v; }
+  // every founding civilization gets a viable seed population; the rest is
+  // shared out by the random weights. Total stays the requested population
+  // (no silent inflation when many civilizations share few people).
+  const floorEach = Math.min(42, Math.floor(population / civCount));
+  const rest = population - floorEach * civCount;
   let assigned = 0;
   for (let i = 0; i < civCount; i++) {
-    const pop = i === civCount - 1 ? population - assigned : Math.round((population * (shares[i] as number)) / total);
-    assigned += pop;
-    makeCiv(s, r, Math.max(40, pop));
+    const extra = i === civCount - 1 ? rest - assigned
+      : Math.round((rest * (shares[i] as number)) / total);
+    assigned += extra;
+    makeCiv(s, r, Math.max(8, floorEach + extra));
   }
   ensureResidentLayer(s, r);
   s.rng = r.s;
@@ -608,8 +627,8 @@ function makeResident(
 }
 
 const NODE_SPEC: Record<NodeKind, { cap: number; regen: number }> = {
-  food: { cap: 2600, regen: 175 }, game: { cap: 1900, regen: 100 },
-  fish: { cap: 2300, regen: 155 }, water: { cap: 9500, regen: 1700 },
+  food: { cap: 3200, regen: 215 }, game: { cap: 2400, regen: 128 },
+  fish: { cap: 2900, regen: 190 }, water: { cap: 9500, regen: 1700 },
   wood: { cap: 4300, regen: 95 }, stone: { cap: 6500, regen: 30 },
   ore: { cap: 3400, regen: 34 },
 };
@@ -865,7 +884,21 @@ function seedResidentsForTribe(
 /** Build (or migrate) the resident layer. Safe on old saves: existing civ
  *  population / food / tech are converted into tribes, stores and people
  *  without resetting the world. Returns true if it changed anything. */
+/** Fill auto-evolution fields on old saves. The watermark starts at the
+ *  last time the creator was seen, so the first reopen after this update
+ *  catches the world up for the time it was left alone. */
+export function ensureAutoFields(s: WorldState): void {
+  if (typeof s.offlineEnabled !== "boolean") s.offlineEnabled = true;
+  if (!s.lastAdvancedAt || !Number.isFinite(s.lastAdvancedAt)) {
+    s.lastAdvancedAt = s.lastSeenAt || Date.now();
+  }
+  if (s.lastAutoAt === undefined) s.lastAutoAt = null;
+  if (typeof s.lastAutoSeasons !== "number") s.lastAutoSeasons = 0;
+  if (s.lastAutoLabel === undefined) s.lastAutoLabel = null;
+}
+
 export function ensureResidentLayer(s: WorldState, r?: Rng): boolean {
+  ensureAutoFields(s);
   if (Array.isArray(s.residents) && s.residents.length > 0 && Array.isArray(s.tribes)) {
     const changed = ensureSocialLayer(s, r);
     const worldChanged = ensureWorldLayer(s, r);
@@ -882,7 +915,8 @@ export function ensureResidentLayer(s: WorldState, r?: Rng): boolean {
     for (const city of settlements) {
       const share = clamp(city.pop / Math.max(civ.pop, 1), 0.08, 1);
       const pop = Math.max(24, civ.pop * share);
-      const agents = clamp(Math.round(MAX_AGENTS * (pop / totalPopAll)), 24, Math.round(pop));
+      const agents = clamp(Math.round(MAX_AGENTS * (pop / totalPopAll)),
+        Math.min(24, Math.round(pop)), Math.round(pop));
       const tribe = createTribe(s, rng, civ, city.x, city.y, {
         name: settlements.length === 1 ? `${civ.name.replace(/部落|氏族|联盟|王国|共和国|帝国|联邦|城邦/g, "")}部落` : undefined,
         cityName: city.name,
@@ -1191,18 +1225,90 @@ export function housingCapacity(tribe: Tribe): number {
 function chooseProject(tribe: Tribe, pop: number): { kind: string; needed: number; cost: Partial<Store> } | null {
   const housingCap = housingCapacity(tribe);
   if (tribe.buildings.campfire === 0) return { kind: "篝火", needed: 26, cost: { wood: 26, stone: 8 } };
-  if (housingCap < pop * 0.92) return { kind: "茅屋", needed: 30, cost: { wood: 17, stone: 3, hide: 1 } };
+  if (housingCap < pop * 1.02) return { kind: "茅屋", needed: 26, cost: { wood: 15, stone: 3, hide: 1 } };
   if (hasTech(tribe, "storage") && tribe.buildings.storage < Math.ceil(pop / 240)) {
     return { kind: "储藏室", needed: 44, cost: { wood: 26, stone: 10 } };
   }
-  if (hasTech(tribe, "agriculture") && tribe.buildings.farms < Math.ceil(pop / 48)) {
+  if (hasTech(tribe, "agriculture") && tribe.buildings.farms < Math.ceil(pop / 34)) {
     return { kind: "农田", needed: 34, cost: { wood: 8 } };
   }
   if (hasTech(tribe, "domestication") && tribe.buildings.pens < Math.ceil(pop / 85)) {
     return { kind: "畜栏", needed: 36, cost: { wood: 22, hide: 2 } };
   }
-  if (housingCap < pop * 1.06) return { kind: "茅屋", needed: 30, cost: { wood: 17, stone: 3, hide: 1 } };
+  if (housingCap < pop * 1.2) return { kind: "茅屋", needed: 26, cost: { wood: 15, stone: 3, hide: 1 } };
   return null;
+}
+
+/** Representation bookkeeping for the agent cap (population is conserved):
+ *  two elder households in one tribe merge into a single agent, freeing a
+ *  slot so a newborn can exist as its own young agent instead of being
+ *  absorbed into an ageing household. Without this the agent pool ages
+ *  as a whole, the fertile share collapses, and population spirals down
+ *  even with full granaries. */
+function freeAgentSlot(s: WorldState, tribe: Tribe): boolean {
+  const elders = s.residents
+    .filter((q) => q.tribeId === tribe.id && q.age >= 62 && q.id !== tribe.leaderId)
+    .sort((a, b) => b.age - a.age);
+  const keep = elders[0], drop = elders[1];
+  if (!keep || !drop) return false;
+  const totalN = keep.n + drop.n;
+  keep.age = r1((keep.age * keep.n + drop.age * drop.n) / totalN);
+  keep.health = r1((keep.health * keep.n + drop.health * drop.n) / totalN);
+  keep.n = Math.round(totalN * 100) / 100;
+  if (keep.stash && drop.stash) {
+    for (const k of Object.keys(keep.stash) as ResourceKind[]) {
+      keep.stash[k] = r1(keep.stash[k] + drop.stash[k]);
+    }
+  }
+  keep.goods = r1((keep.goods ?? 0) + (drop.goods ?? 0));
+  keep.children += drop.children;
+  for (const q of s.residents) {
+    if (q.spouseId === drop.id) q.spouseId = q.id === keep.id ? null : keep.id;
+    if (q.mentorId === drop.id) q.mentorId = keep.id;
+    if (q.pregBy === drop.id) q.pregBy = keep.id;
+  }
+  if (keep.spouseId === drop.id) keep.spouseId = null;
+  s.residents = s.residents.filter((q) => q.id !== drop.id);
+  return true;
+}
+
+/** A multi-person household agent contains several generations. When its
+ *  head is older and the household is large, the grown children set up
+ *  their own household: a young-adult agent splits off with its share of
+ *  people and property. Population and goods are conserved; what changes
+ *  is that the young generation becomes visible to marriage, work and
+ *  childbearing instead of ageing inside a parent's record. */
+function householdFission(s: WorldState, r: Rng, tribe: Tribe, members: Resident[]) {
+  if (s.season !== 0) return; // once a year, in spring
+  let split = 0;
+  for (const p of [...members]) {
+    if (split >= 8 || s.residents.length >= MAX_AGENTS) break;
+    if (p.n < 2.8 || p.age < 44 || p.preg > 0) continue;
+    if (!r.chance(p.age >= 56 ? 0.85 : 0.5)) continue;
+    const youngN = Math.max(1, Math.floor(p.n * r.range(0.38, 0.52)));
+    if (p.n - youngN < 1) continue;
+    const young = makeResident(s, r, tribe.civId, tribe.id, tribe.x, tribe.y,
+      r.range(20, 31), youngN, [p]);
+    young.techs = [...p.techs];
+    young.house = p.house;
+    young.hunger = p.hunger; young.morale = clamp(p.morale + r.range(-4, 8), 0, 100);
+    young.health = clamp(66 + p.health * 0.3, 45, 98);
+    if (p.stash && young.stash) {
+      const share = youngN / p.n;
+      for (const k of Object.keys(p.stash) as ResourceKind[]) {
+        const moved = r1(p.stash[k] * share);
+        p.stash[k] = r1(p.stash[k] - moved);
+        young.stash[k] = r1(young.stash[k] + moved);
+      }
+    }
+    young.goods = r1((p.goods ?? 0) * (youngN / p.n));
+    p.goods = r1((p.goods ?? 0) - young.goods);
+    p.n = Math.round((p.n - youngN) * 100) / 100;
+    setBond(s, young, p, "kin", 58, `${s.year}年分家自立`);
+    residentLog(p, `${s.year}年，家中年轻一代分家自立，${young.name}另起炉灶。`);
+    residentLog(young, `${s.year}年，从${p.name}家中分出，自立门户。`);
+    split++;
+  }
 }
 
 function tickTribeSeason(s: WorldState, r: Rng, tribe: Tribe) {
@@ -1251,11 +1357,11 @@ function tickTribeSeason(s: WorldState, r: Rng, tribe: Tribe) {
         (tribe.urban?.project?.phase === "build" ? 0.8 : 0) : 0.1,
     craft: tribe.tools < 78 || tribe.clothing < 70 ? 0.85 : 0.3 +
       (tribe.urban?.buildings.workshop ?? 0) * 0.35,
-    farm: hasTech(tribe, "agriculture") && tribe.buildings.farms > 0 && season !== 3 ? 1.5 + foodDef * 1.6 : 0,
+    farm: hasTech(tribe, "agriculture") && tribe.buildings.farms > 0 && season !== 3 ? 1.75 + foodDef * 1.9 : 0,
     herd: hasTech(tribe, "domestication") && tribe.buildings.pens > 0 ? 0.8 : 0,
     explore: 0.42 + scarcity * 1.5 + members.filter((p) => (p.pers?.curious ?? 0) > 68).length / Math.max(members.length, 1) * 0.5,
     teach: knownTechCount(tribe) > 0 ? 0.42 + (tribe.culture?.cohesion ?? 50) / 320 : 0.1,
-    social: 0.38 + (tribe.culture?.cohesion ?? 50) / 260,
+    social: 0.52 + (tribe.culture?.cohesion ?? 50) / 260,
     care: members.filter((p) => p.sick > 0).length > 2 ? 0.55 : 0.12,
     research: knownTechCount(tribe) >= 9
       ? 0.3 + eraOf(civ?.tech ?? 0) * 0.08 + (tribe.urban?.buildings.school ?? 0) * 0.55 +
@@ -1430,7 +1536,7 @@ function tickTribeSeason(s: WorldState, r: Rng, tribe: Tribe) {
       const plots = tribe.buildings.farms +
         (tribe.settlements ?? []).reduce((a, st) => a + st.farms, 0);
       if (season === 2) { // autumn harvest, seed kept back
-        const harvest = Math.max(0, Math.min(plots * 26, 9.5 * eff * r.range(0.8, 1.25)) *
+        const harvest = Math.max(0, Math.min(plots * 48, 13.5 * eff * r.range(0.8, 1.25)) *
           (0.7 + s.climate * 0.18) * (tribe.envFx?.farmMul ?? 1) *
           (hasAdv(tribe, "irrigation") ? 1.3 : 1) * (hasAdv(tribe, "iron") ? 1.14 : 1) *
           (hasAdv(tribe, "astronomy") ? 1.08 : 1));
@@ -1523,7 +1629,7 @@ function tickTribeSeason(s: WorldState, r: Rng, tribe: Tribe) {
       p.energy = clamp(p.energy + 6, 0, 100);
     } else if (action === "social") {
       p.morale = clamp(p.morale + r.range(3, 9), 0, 100);
-      if (!p.spouseId && p.age >= 16 && p.age <= 45 && r.chance(0.16)) {
+      if (!p.spouseId && p.age >= 16 && p.age <= 48 && r.chance(0.3)) {
         // partners are chosen by existing affinity, character fit and means
         const candidates = members.filter((q) => q.id !== p.id && !q.spouseId &&
           q.sex !== p.sex && q.age >= 16 && q.age <= 48 && Math.abs(q.age - p.age) < 16 &&
@@ -1621,7 +1727,7 @@ function tickTribeSeason(s: WorldState, r: Rng, tribe: Tribe) {
   }
 
   // ---- spoilage, fuel, consumption & allocation ----
-  const spoil = clamp(0.085 - (hasTech(tribe, "storage") ? 0.035 : 0) -
+  const spoil = clamp(0.07 - (hasTech(tribe, "storage") ? 0.032 : 0) -
     tribe.buildings.storage * 0.008 - (hasTech(tribe, "pottery") ? 0.02 : 0) -
     (winter ? 0.025 : 0), 0.008, 0.12);
   tribe.store.food *= 1 - spoil;
@@ -1680,7 +1786,7 @@ function tickTribeSeason(s: WorldState, r: Rng, tribe: Tribe) {
     p.age = r1(p.age + 0.25);
     p.hunger = clamp(p.hunger + 36 - foodRatio * 42 - waterRatio * 5, 0, 100);
     if (p.hunger > 68) p.health = clamp(p.health - (p.hunger - 68) * 0.22, 1, 100);
-    else if (foodRatio > 0.9 && p.sick === 0) p.health = clamp(p.health + r.range(0.6, 2.4), 0, 100);
+    else if (foodRatio > 0.9 && p.sick === 0) p.health = clamp(p.health + r.range(0.9, 2.9), 0, 100);
     if (waterRatio < 0.6) p.health = clamp(p.health - (0.6 - waterRatio) * 16, 1, 100);
     if (winter && tribe.clothing < 34) p.health = clamp(p.health - (34 - tribe.clothing) * 0.07, 1, 100);
     if (density > 1.25) p.health = clamp(p.health - 1.6 * clamp(1.25 - sanitation / 130, 0.35, 1.25), 1, 100);
@@ -1698,11 +1804,11 @@ function tickTribeSeason(s: WorldState, r: Rng, tribe: Tribe) {
     }
     p.energy = clamp(p.energy + 21, 0, 100); // nightly sleep
     // mortality: age, health, hunger, disease
-    let hazard = p.age < 2 ? 0.011 : p.age < 13 ? 0.0025 : p.age < 45 ? 0.0022
-      : p.age < 58 ? 0.006 : p.age < 70 ? 0.018 : p.age < 82 ? 0.05 : 0.12;
+    let hazard = p.age < 2 ? 0.0085 : p.age < 13 ? 0.002 : p.age < 45 ? 0.0019
+      : p.age < 58 ? 0.005 : p.age < 70 ? 0.016 : p.age < 82 ? 0.046 : 0.11;
     hazard *= clamp(1.7 - p.health / 72, 0.35, 2.6);
     if (p.hunger > 86) hazard += 0.05 + (p.hunger - 86) * 0.006;
-    if (p.sick > 0) hazard += 0.02;
+    if (p.sick > 0) hazard += 0.016;
     if (p.n <= 1.01) {
       if (r.chance(hazard)) {
         const cause = p.hunger > 86 ? "在饥荒中死去" : p.sick > 0 ? "因病离世"
@@ -1725,26 +1831,32 @@ function tickTribeSeason(s: WorldState, r: Rng, tribe: Tribe) {
 
   // ---- family & births: gated by food, housing, health, carrying capacity ----
   const aliveMembers = tribeMembers(s, tribe.id);
-  const carrying = localFood * 2.6 + tribe.buildings.farms * 130 + tribe.herd * 3.2 + 190;
+  householdFission(s, r, tribe, aliveMembers);
+  const carrying = localFood * 3.4 + tribe.buildings.farms * 195 + tribe.herd * 3.6 + 240;
   const birthClimate = clamp(
-    (foodRatio - 0.42) * 1.15 + (housingCap >= pop ? 0.34 : -0.3) +
-    (pop < carrying ? 0.3 : -0.45) + (tribe.morale - 55) / 160, -0.6, 1.25);
+    (foodRatio - 0.4) * 1.2 +
+    (housingCap >= pop * 0.95 ? 0.36 : housingCap >= pop * 0.72 ? 0.04 : -0.32) +
+    (pop < carrying * 0.72 ? 0.34 : pop < carrying ? 0.08 : -0.5) +
+    (tribe.morale - 55) / 160, -0.65, 1.3);
   for (const p of aliveMembers) {
-    if (p.sex !== "女" || p.age < 17 || p.age > 43 || !p.spouseId) continue;
+    if (p.sex !== "女" || p.age < 17 || p.age > 45 || !p.spouseId) continue;
     if (p.preg > 0) {
       p.preg--;
       if (p.preg === 0) {
         const father = s.residents.find((q) => q.id === p.pregBy);
         const parents = father ? [p, father] : [p];
-        if (s.residents.length >= MAX_AGENTS) {
-          p.n = Math.round((p.n + 1) * 100) / 100; // newborn joins the household agent
-          tribe.births += 1;
+        // a household agent stands for several women; its births scale
+        // with household size instead of being capped at one baby
+        const babies = 1 + (p.n > 2.2 ? Math.floor((p.n - 1) * r.range(0.3, 0.85)) : 0);
+        if (s.residents.length >= MAX_AGENTS && !freeAgentSlot(s, tribe)) {
+          p.n = Math.round((p.n + babies) * 100) / 100; // newborns join the household
+          tribe.births += babies;
         } else {
-          const baby = makeResident(s, r, tribe.civId, tribe.id, tribe.x, tribe.y, 0, 1, parents);
+          const baby = makeResident(s, r, tribe.civId, tribe.id, tribe.x, tribe.y, 0, babies, parents);
           baby.hunger = 24; baby.health = clamp(58 + p.health * 0.4, 40, 98);
           for (const parent of parents) setBond(s, baby, parent, "kin", 62, `${s.year}年出生`);
           if (father) setBond(s, p, father, "love", 7, `${s.year}年孩子${baby.name}出生`);
-          tribe.births += 1;
+          tribe.births += babies;
           residentLog(p, `${s.year}年${seasonName(season)}季，孩子${baby.name}出生了。`);
           if (father) residentLog(father, `${s.year}年${seasonName(season)}季，孩子${baby.name}出生了。`);
           if (r.chance(0.03)) {
@@ -1759,10 +1871,10 @@ function tickTribeSeason(s: WorldState, r: Rng, tribe: Tribe) {
       continue;
     }
     const spouse = s.residents.find((q) => q.id === p.spouseId);
-    if (!spouse || spouse.age > 58) continue;
-    const chance = clamp(0.072 * birthClimate *
-      (p.health > 62 ? 1 : 0.35) * (p.hunger < 62 ? 1 : 0.3) *
-      (p.children >= 6 ? 0.35 : 1) * Math.sqrt(Math.min(p.n, 4)), 0, 0.24);
+    if (!spouse || spouse.age > 60) continue;
+    const chance = clamp(0.098 * birthClimate *
+      (p.health > 58 ? 1 : 0.4) * (p.hunger < 64 ? 1 : 0.32) *
+      (p.children >= 7 ? 0.45 : 1) * Math.pow(Math.min(p.n, 9), 0.72), 0, 0.3);
     if (r.chance(chance)) { p.preg = 3; p.pregBy = spouse.id; }
   }
 
@@ -1812,12 +1924,13 @@ function tribeDynamics(s: WorldState, r: Rng) {
       (tribe.envFx?.hazard ? 0.34 : 0); // disaster pushes people to move
     const sinceMove = s.seasonCount - tribe.lastMoveSeason;
 
-    // merge: a dwindling tribe joins a nearby friendly one
-    if (pop < 46 && sinceMove > 6) {
+    // merge: a dwindling tribe joins a nearby friendly one (young founding
+    // tribes get a grace period to establish themselves first)
+    if (pop < 30 && sinceMove > 6 && s.year - tribe.foundedYear > 4) {
       const host = s.tribes.find((t) => t.alive && t.id !== tribe.id &&
         distW(t.x, t.y, tribe.x, tribe.y) <= 8 &&
         (t.civId === tribe.civId || relationOf(s, t.civId, tribe.civId) > 26));
-      if (host && r.chance(0.4)) {
+      if (host && r.chance(0.3)) {
         for (const p of members) { p.tribeId = host.id; p.civId = host.civId; p.x = host.x; p.y = host.y; }
         for (const k of Object.keys(tribe.store) as ResourceKind[]) host.store[k] += tribe.store[k];
         host.buildings.huts += Math.floor(tribe.buildings.huts * 0.4);
@@ -1873,8 +1986,12 @@ function tribeDynamics(s: WorldState, r: Rng) {
         continue;
       }
     }
-    // split: growth beyond what the land / housing supports
-    if (pop > 280 && (pressure > 1.08 || pop > 500) && sinceMove > 8 && r.chance(0.14)) {
+    // split: growth beyond what the land / housing supports. Bounded by
+    // how many living tribes the world can sustainably simulate; beyond
+    // that, pressure resolves through migration, settlements and states.
+    const livingTribes = s.tribes.filter((t) => t.alive).length;
+    if (pop > 200 && (pressure > 0.92 || pop > 360) && sinceMove > 8 &&
+        livingTribes < 72 && r.chance(0.16)) {
       const site = bestCampSite(s, r, tribe.x, tribe.y, 6, 13);
       if (!site) continue;
       // who leaves is social: the discontented, the ambitious and those
@@ -1896,7 +2013,7 @@ function tribeDynamics(s: WorldState, r: Rng) {
         const spouse = members.find((q) => q.id === p.spouseId);
         if (spouse && !movers.includes(spouse)) { movers.push(spouse); movedPop += spouse.n; }
       }
-      if (movedPop < 60) continue;
+      if (movedPop < 48) continue;
       const share = movedPop / pop;
       const childStore = emptyStore();
       for (const k of Object.keys(childStore) as ResourceKind[]) {
@@ -1910,7 +2027,10 @@ function tribeDynamics(s: WorldState, r: Rng) {
       // a far-flung offshoot may become its own civilization
       let ownerCiv = civ;
       const capitalDist = distW(civ.x, civ.y, site.x, site.y);
-      if (capitalDist > 17 && movedPop > 150 && r.chance(0.55)) {
+      const civTribes = s.tribes.filter((t) => t.alive && t.civId === civ.id).length;
+      const livingCivs = s.civs.filter((c) => c.alive).length;
+      if (capitalDist > 13 && movedPop > 85 && livingCivs < 56 &&
+          r.chance(civTribes >= 3 ? 0.72 : 0.55)) {
         ownerCiv = makeCiv(s, r, Math.round(movedPop), { x: site.x, y: site.y }, civ);
         s.relations[relKey(civ.id, ownerCiv.id)] = Math.round(r.range(8, 34));
       }
@@ -1960,7 +2080,8 @@ function tribeDynamics(s: WorldState, r: Rng) {
     if (group.length >= 6 && localSupply(s, seedP.x, seedP.y, 7) > 60) {
       const nearCiv = [...s.civs].filter((c) => c.alive)
         .sort((a, b) => distW(a.x, a.y, seedP.x, seedP.y) - distW(b.x, b.y, seedP.x, seedP.y))[0];
-      let owner = nearCiv && distW(nearCiv.x, nearCiv.y, seedP.x, seedP.y) < 13 ? nearCiv : undefined;
+      let owner = nearCiv && (distW(nearCiv.x, nearCiv.y, seedP.x, seedP.y) < 13 ||
+        s.civs.filter((c) => c.alive).length >= 56) ? nearCiv : undefined;
       if (!owner) {
         owner = makeCiv(s, r, Math.round(groupPop),
           { x: Math.round(seedP.x), y: Math.round(seedP.y) });
@@ -2510,7 +2631,15 @@ function factionSplit(s: WorldState, r: Rng, tribe: Tribe, challenger: Resident,
   for (const [id, slot] of Object.entries(tribe.techs)) {
     childTechs[id] = { m: Math.round(slot.m * 0.94), xp: Math.round(slot.xp * 0.88) };
   }
-  const child = createTribe(s, r, civ, site.x, site.y, {
+  // a secession far from the old capital, with enough people to stand
+  // alone, becomes a new civilization rather than a rebellious province
+  let ownerCiv = civ;
+  if (distW(civ.x, civ.y, site.x, site.y) > 13 && movedPop > 85 &&
+      s.civs.filter((c) => c.alive).length < 56 && r.chance(0.45)) {
+    ownerCiv = makeCiv(s, r, Math.round(movedPop), { x: site.x, y: site.y }, civ);
+    s.relations[relKey(civ.id, ownerCiv.id)] = Math.round(r.range(-32, -6));
+  }
+  const child = createTribe(s, r, ownerCiv, site.x, site.y, {
     parent: tribe, store: childStore, techs: childTechs,
   });
   child.buildings = { huts: Math.ceil(movedPop / 17), campfire: tribe.buildings.campfire,
@@ -2525,7 +2654,7 @@ function factionSplit(s: WorldState, r: Rng, tribe: Tribe, challenger: Resident,
   child.legitimacy = 54; child.unrest = 18;
   const oldLeader = members.find((q) => q.id === tribe.leaderId);
   for (const q of movers) {
-    q.tribeId = child.id;
+    q.tribeId = child.id; q.civId = ownerCiv.id;
     q.x = site.x + r.range(-1, 1); q.y = site.y + r.range(-1, 1);
     addMem(q, `${s.year}年随${challenger.name}离开${tribe.name}，另建${child.name}`);
   }
@@ -2539,8 +2668,9 @@ function factionSplit(s: WorldState, r: Rng, tribe: Tribe, challenger: Resident,
   tribe.legitimacy = clamp((tribe.legitimacy ?? 50) + 8, 0, 100);
   for (const nd of s.nodes) if (distW(site.x, site.y, nd.x, nd.y) <= 8) nd.known = true;
   addEvent(s, "权力", `${child.name}因权力斗争从${tribe.name}分裂`,
-    `不满与野心积累到临界点：${challenger.name}带着约${Math.round(movedPop)}名支持者在${child.cityName}另建${child.name}，自任首领。两个部落同源同语，关系却降到冰点。`,
-    tribe.civId);
+    `不满与野心积累到临界点：${challenger.name}带着约${Math.round(movedPop)}名支持者在${child.cityName}另建${child.name}，自任首领。` +
+    `${ownerCiv.id !== civ.id ? `山高路远，他们自此成为独立文明${ownerCiv.name}。` : "两个部落同源同语，关系却降到冰点。"}`,
+    ownerCiv.id);
   return true;
 }
 
@@ -3204,6 +3334,22 @@ function tickYearBody(s: WorldState, r: Rng) {
     s.people = s.people.filter((p) => p.alive || keep.has(p.id));
   }
 
+  // bounded long-run state: keep the most recent dead tribes for the
+  // museum/history views, forget stale diplomacy between strangers and
+  // trade routes whose endpoints are gone. Living world is untouched.
+  const deadTribes = s.tribes.filter((t) => !t.alive);
+  if (deadTribes.length > 48) {
+    const keepDead = new Set(deadTribes.slice(-48).map((t) => t.id));
+    s.tribes = s.tribes.filter((t) => t.alive || keepDead.has(t.id));
+  }
+  const livingTribeIds = new Set(s.tribes.filter((t) => t.alive).map((t) => t.id));
+  s.diplomacy = (s.diplomacy ?? []).filter((d) =>
+    (livingTribeIds.has(d.a) && livingTribeIds.has(d.b)) &&
+    (d.allied || s.seasonCount - d.lastContactSeason <= 96 ||
+      Math.abs(d.score) >= 24 || d.tradeVol >= 12 || d.kinship > 0));
+  s.routes = (s.routes ?? []).filter((rt) =>
+    livingTribeIds.has(rt.a) && livingTribeIds.has(rt.b));
+
   s.creatorMyth = Math.min(100, s.creatorMyth + civs.reduce((a, c) => a + c.faith, 0) / Math.max(civs.length, 1) * 0.004);
   if (s.year % 10 === 0) generateReport(s);
   if (s.year % 5 === 0) {
@@ -3483,6 +3629,13 @@ function leaderOf(s: WorldState, tribe: Tribe): Resident | undefined {
 function relMem(_s: WorldState, rel: TribeRelation, text: string) {
   rel.mem.push(text);
   if (rel.mem.length > 6) rel.mem.splice(0, rel.mem.length - 6);
+}
+/** Existing relation only — never creates a record. Distant tribes that
+ *  have never met should not accumulate diplomacy entries, which keeps
+ *  state size and per-season pair work bounded as tribe counts grow. */
+export function peekRelation(s: WorldState, a: number, b: number): TribeRelation | undefined {
+  const lo = Math.min(a, b), hi = Math.max(a, b);
+  return (s.diplomacy ?? []).find((d) => d.a === lo && d.b === hi);
 }
 export function relationBetween(s: WorldState, a: number, b: number): TribeRelation {
   const lo = Math.min(a, b), hi = Math.max(a, b);
@@ -3955,7 +4108,9 @@ function tickDiplomacy(s: WorldState, r: Rng) {
   for (let i = 0; i < tribes.length; i++) for (let j = i + 1; j < tribes.length; j++) {
     const a = tribes[i] as Tribe, b = tribes[j] as Tribe;
     const dist = distW(a.x, a.y, b.x, b.y);
-    const rel = relationBetween(s, a.id, b.id);
+    const existing = peekRelation(s, a.id, b.id);
+    if (!existing && dist > 26) continue; // strangers across the world
+    const rel = existing ?? relationBetween(s, a.id, b.id);
     if (dist > 30 && s.seasonCount - rel.lastContactSeason > 24) continue;
     const leaderA = leaderOf(s, a), leaderB = leaderOf(s, b);
     const wise = ((leaderA?.pers?.wise ?? 50) + (leaderB?.pers?.wise ?? 50)) / 2;
@@ -4013,7 +4168,8 @@ function tickDiplomacy(s: WorldState, r: Rng) {
     // ---- alliance: trust + a shared worry makes it real
     if (!rel.allied && rel.score > 44 && rel.trust > 34 && dist <= 26 && r.chance(0.07)) {
       const sharedThreat = tribes.some((t) => t.id !== a.id && t.id !== b.id &&
-        (relationBetween(s, a.id, t.id).score < -34 || relationBetween(s, b.id, t.id).score < -34));
+        ((peekRelation(s, a.id, t.id)?.score ?? 0) < -34 ||
+         (peekRelation(s, b.id, t.id)?.score ?? 0) < -34));
       if (sharedThreat || rel.tradeVol > 320 || rel.kinship >= 2) {
         rel.allied = true;
         relMem(s, rel, `${s.year}年，${a.name}与${b.name}缔结联盟`);

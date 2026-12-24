@@ -6,6 +6,69 @@ import {
   godAction, totalPop, type GodKind, type WorldState,
 } from "./sim";
 
+// Auto-evolution rate: one game season per 15 real minutes (1 year/hour,
+// 24 years/day). The hourly background job, the legacy daily job and the
+// reopen catch-up all advance from the same `lastAdvancedAt` watermark in
+// the world state, so each stretch of real time is simulated exactly once.
+// A single catch-up is capped at 60 years so a long absence stays readable
+// (and bounded in compute); the watermark then jumps to now.
+const AUTO_SEASON_MS = 15 * 60 * 1000;
+const AUTO_MAX_SEASONS = 240; // 60 years
+
+function fmtSeasons(seasons: number): string {
+  if (seasons < 4) return `${seasons}个季节`;
+  const years = seasons / 4;
+  return `${Number.isInteger(years) ? years : years.toFixed(1)}年`;
+}
+
+/** Advance the world for real time elapsed since the watermark.
+ *  Returns seasons advanced (0 when paused or <15 minutes elapsed). */
+function autoAdvance(state: WorldState, now: number, label: string): number {
+  if (!state.offlineEnabled) {
+    state.lastAdvancedAt = now; // paused time never accumulates
+    return 0;
+  }
+  const elapsed = Math.floor((now - state.lastAdvancedAt) / AUTO_SEASON_MS);
+  if (elapsed < 1) return 0;
+  const seasons = Math.min(elapsed, AUTO_MAX_SEASONS);
+  const fromYear = state.year;
+  advanceSeasons(state, seasons);
+  state.lastAdvancedAt = seasons < elapsed
+    ? now
+    : state.lastAdvancedAt + seasons * AUTO_SEASON_MS;
+  state.lastAutoAt = now;
+  state.lastAutoSeasons = seasons;
+  state.lastAutoLabel = label;
+  state.briefing = briefingFrom(state, fromYear,
+    `${label}（自动推进${fmtSeasons(seasons)}）`);
+  return seasons;
+}
+
+/** Manual play / intervention counts as "caught up to now", so the
+ *  background job never re-simulates time the creator spent in-world. */
+function markPresent(state: WorldState) {
+  const now = Date.now();
+  state.lastSeenAt = now;
+  state.lastAdvancedAt = now;
+}
+
+const autoResponse = z.object({
+  advanced: z.boolean(), seasons: z.number(), years: z.number(),
+  year: z.number(), briefing: z.string().nullable(),
+});
+type AutoResponse = z.infer<typeof autoResponse>;
+
+async function runAutoEvolution(ctx: Ctx, label: string): Promise<AutoResponse> {
+  const { active } = await loadActive(ctx);
+  const state = parseState(active);
+  const seasons = autoAdvance(state, Date.now(), label);
+  await saveState(ctx, active.id, state);
+  return {
+    advanced: seasons > 0, seasons, years: seasons / 4,
+    year: state.year, briefing: seasons > 0 ? state.briefing : null,
+  };
+}
+
 const worldOut = z.object({
   id: z.number(), name: z.string(), seed: z.string(), state: z.string(),
 });
@@ -76,27 +139,24 @@ async function saveState(ctx: Ctx, worldId: number, state: WorldState) {
 
 export const Actions = {
   getState: defineAction({
-    description: "读取当前世界（首次打开时创建起源星：1000人、3个原始文明），并按离线时长补算演化、生成简报。",
+    description: "读取当前世界（首次打开时创建起源星：1000人、3个原始文明），并按离开时长补算离线演化（每15分钟1季）、生成简报。",
     request: z.object({}),
     response: stateResponse,
     async handler(ctx): Promise<StateResponse> {
       const { active } = await loadActive(ctx);
       const state = parseState(active);
       const now = Date.now();
-      const elapsedMin = (now - (state.lastSeenAt || now)) / 60000;
-      let notice: string | null = null;
-      if (state.offlineEnabled && elapsedMin >= 10) {
-        const years = Math.min(120, Math.floor(elapsedMin / 10));
-        if (years >= 1) {
-          const from = state.year;
-          advance(state, years);
-          state.briefing = briefingFrom(state, from, `离线演化简报（你离开了约${Math.round(elapsedMin)}分钟）`);
-          notice = state.briefing;
-        }
-      }
+      const awayMin = Math.max(0, Math.round((now - state.lastAdvancedAt) / 60000));
+      const awayText = awayMin >= 2880 ? `约${Math.round(awayMin / 1440)}天`
+        : awayMin >= 120 ? `约${Math.round(awayMin / 60)}小时`
+        : `约${awayMin}分钟`;
+      // Reopen catch-up from the shared watermark: even a 15-minute
+      // absence visibly moves the world by one season. The briefing
+      // banner in the UI shows the result, so no duplicate notice.
+      autoAdvance(state, now, `离线演化简报（你离开了${awayText}）`);
       state.lastSeenAt = now;
       await saveState(ctx, active.id, state);
-      return buildResponse(ctx, notice);
+      return buildResponse(ctx);
     },
   }),
 
@@ -108,7 +168,7 @@ export const Actions = {
       const { active } = await loadActive(ctx);
       const state = parseState(active);
       advance(state, args.years);
-      state.lastSeenAt = Date.now();
+      markPresent(state);
       await saveState(ctx, active.id, state);
       return buildResponse(ctx);
     },
@@ -122,7 +182,7 @@ export const Actions = {
       const { active } = await loadActive(ctx);
       const state = parseState(active);
       advanceSeasons(state, args.seasons);
-      state.lastSeenAt = Date.now();
+      markPresent(state);
       await saveState(ctx, active.id, state);
       return buildResponse(ctx);
     },
@@ -142,19 +202,19 @@ export const Actions = {
       const { active } = await loadActive(ctx);
       const state = parseState(active);
       const text = godAction(state, args.kind as GodKind, args.civId, args.x, args.y);
-      state.lastSeenAt = Date.now();
+      markPresent(state);
       await saveState(ctx, active.id, state);
       return buildResponse(ctx, text);
     },
   }),
 
   newWorld: defineAction({
-    description: "重新创世：用自定义名称、种子、初始人口与文明数生成一颗新星球并切换过去。",
+    description: "重新创世：用自定义名称、种子、初始人口与文明数（1–32个原始文明，之后还会自然分裂出更多）生成一颗新星球并切换过去。",
     request: z.object({
       name: z.string().trim().min(1).max(24),
       seed: z.string().trim().min(1).max(40),
       population: z.number().int().min(100).max(20000),
-      civCount: z.number().int().min(1).max(8),
+      civCount: z.number().int().min(1).max(32),
     }),
     response: stateResponse,
     async handler(ctx, args): Promise<StateResponse> {
@@ -170,7 +230,7 @@ export const Actions = {
   }),
 
   switchWorld: defineAction({
-    description: "切换到另一个已保存的世界。",
+    description: "切换到另一个已保存的世界，并按它沉睡的时长补算离线演化。",
     request: z.object({ worldId: z.number().int() }),
     response: stateResponse,
     async handler(ctx, args): Promise<StateResponse> {
@@ -178,6 +238,14 @@ export const Actions = {
       await db.update(schema.worlds).set({ isActive: 0 });
       await db.update(schema.worlds).set({ isActive: 1 }).where(eq(schema.worlds.id, args.worldId));
       ctx.invalidateQueries();
+      const { active } = await loadActive(ctx);
+      if (active.id === args.worldId) {
+        const state = parseState(active);
+        const now = Date.now();
+        autoAdvance(state, now, "离线演化简报（这个世界在你不在时继续生长）");
+        state.lastSeenAt = now;
+        await saveState(ctx, active.id, state);
+      }
       return buildResponse(ctx);
     },
   }),
@@ -227,7 +295,7 @@ export const Actions = {
       if (!snap) throw new Error("快照不存在");
       const state = JSON.parse(snap.state) as WorldState;
       ensureResidentLayer(state);
-      state.lastSeenAt = Date.now();
+      markPresent(state); // restored past is not re-simulated as absence
       await saveState(ctx, active.id, state);
       return buildResponse(ctx, `已回溯到快照「${snap.name}」（${snap.year}年）。`);
     },
@@ -246,34 +314,36 @@ export const Actions = {
   }),
 
   setOffline: defineAction({
-    description: "开启或暂停离线/后台演化。",
+    description: "开启或暂停离线/后台自动演化（暂停期间的时间不累积，重新开启后从当下开始）。",
     request: z.object({ enabled: z.boolean() }),
     response: stateResponse,
     async handler(ctx, args): Promise<StateResponse> {
       const { active } = await loadActive(ctx);
       const state = parseState(active);
       state.offlineEnabled = args.enabled;
-      state.lastSeenAt = Date.now();
+      markPresent(state);
       await saveState(ctx, active.id, state);
-      return buildResponse(ctx, args.enabled ? "离线演化已开启。" : "离线演化已暂停，世界将等你回来。");
+      return buildResponse(ctx, args.enabled
+        ? "自动演化已开启：每小时后台推进约1年，离开后回来还会补算并生成简报。"
+        : "自动演化已暂停，世界将等你回来。");
+    },
+  }),
+
+  autoEvolution: defineAction({
+    description: "每小时后台自动演化：按真实流逝时间比例推进世界（每15分钟1季、约1年/小时）并记录离线简报；用户暂停离线演化时不推进；与每日演化共用同一水位线，不重复推进同一段时间。",
+    request: z.object({}),
+    response: autoResponse,
+    async handler(ctx): Promise<AutoResponse> {
+      return runAutoEvolution(ctx, "后台自动演化简报");
     },
   }),
 
   dailyEvolution: defineAction({
-    description: "每日后台演化：若未暂停离线演化，按同一套居民模拟推进世界25年并记录发展简报。",
+    description: "每日后台演化：与每小时自动演化共用同一水位线，按真实流逝时间比例补推进（不重复计算同一段时间），暂停离线演化时不推进。",
     request: z.object({}),
-    response: z.object({ advanced: z.boolean(), year: z.number(), briefing: z.string().nullable() }),
-    async handler(ctx) {
-      const { active } = await loadActive(ctx);
-      const state = parseState(active);
-      if (!state.offlineEnabled) {
-        return { advanced: false, year: state.year, briefing: null };
-      }
-      const from = state.year;
-      advance(state, 25);
-      state.briefing = briefingFrom(state, from, "每日演化简报");
-      await saveState(ctx, active.id, state);
-      return { advanced: true, year: state.year, briefing: state.briefing };
+    response: autoResponse,
+    async handler(ctx): Promise<AutoResponse> {
+      return runAutoEvolution(ctx, "每日演化简报");
     },
   }),
 } satisfies ActionsModule;
