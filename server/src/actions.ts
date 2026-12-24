@@ -23,7 +23,7 @@ function fmtSeasons(seasons: number): string {
 
 /** Advance the world for real time elapsed since the watermark.
  *  Returns seasons advanced (0 when paused or <15 minutes elapsed). */
-function autoAdvance(state: WorldState, now: number, label: string): number {
+export function autoAdvance(state: WorldState, now: number, label: string): number {
   if (!state.offlineEnabled) {
     state.lastAdvancedAt = now; // paused time never accumulates
     return 0;
