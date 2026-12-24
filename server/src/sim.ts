@@ -4737,3 +4737,1784 @@ export function briefingFrom(s: WorldState, fromYear: number, label: string): st
     : "尚无国家诞生，部落仍在积累建国的条件。";
   return `${label}：世界从${fromYear}年演化到${s.year}年，全球人口${totalPop(s).toLocaleString()}，存活文明${alive.length}个、部落${tribes.length}个，最先进的部落已掌握${techsKnown}/12项原始科技${leader ? `，最强盛的是${leader.name}（${ERAS[leader.eraIdx ?? 0]}，${Math.round(leader.pop).toLocaleString()}人）` : ""}。${stateLine}${society}${worldLine}\n${highlights || "· 这段时间风平浪静"}`;
 }
+
+// ---------- state formation / city / economy / law / era layer ----------
+// Tribes that jointly sustain population, economic, territorial, governance
+// and technology thresholds found states — never by calendar or one metric.
+// Cities grow through planned, hauled and built construction paid from real
+// stores; currency, tax, wages, laws and courts move real goods between
+// residents, tribe stores, reserves and the treasury. Era judgement scores
+// technology + productivity + population + economy + culture + institutions
+// per civilization and can regress. Everything reads and writes the same
+// residents / tribes / stores as the layers below.
+
+export type PolityKind = "alliance" | "citystate" | "monarchy" | "aristocracy" | "republic";
+export const POLITY_LABELS: Record<PolityKind, string> = {
+  alliance: "部落联盟", citystate: "城邦", monarchy: "君主制",
+  aristocracy: "贵族议会", republic: "共和制",
+};
+export const CITY_TIER_LABELS = ["聚落", "村庄", "城镇", "城市", "都城"] as const;
+
+export interface AdvTechDef {
+  id: string; name: string; domain: SkillKind; threshold: number;
+  prereq: string[]; weight: number; desc: string;
+}
+export const ADV_TECH_DEFS: AdvTechDef[] = [
+  { id: "bronze", name: "冶铜术", domain: "craft", threshold: 2600, prereq: ["pottery", "stoneTools"], weight: 9, desc: "铜锡合炼成青铜，工具、武器与礼器全面升级，金属货币成为可能。" },
+  { id: "writing", name: "文字", domain: "social", threshold: 2400, prereq: ["language"], weight: 9, desc: "账目、律法与史诗被刻写下来，知识不再随人死去，官署与学校有了根基。" },
+  { id: "wheel", name: "车轮与道路", domain: "build", threshold: 2000, prereq: ["woodTools", "domestication"], weight: 6, desc: "车轮与驮畜让商队走得更远、载得更多，道路把聚落连成网络。" },
+  { id: "irrigation", name: "灌溉", domain: "farm", threshold: 2200, prereq: ["agriculture"], weight: 7, desc: "沟渠引水入田，收成不再完全看天，干旱的打击被削弱。" },
+  { id: "masonry", name: "石造建筑", domain: "build", threshold: 2400, prereq: ["stoneTools", "hut"], weight: 7, desc: "石墙、石基与拱券让城墙、官署与神庙拔地而起。" },
+  { id: "sailing", name: "航海术", domain: "explore", threshold: 2000, prereq: ["woodTools", "fishing"], weight: 6, desc: "帆船与星图打开海路，港口成为财富与消息的门户。" },
+  { id: "medicine", name: "医学", domain: "social", threshold: 2200, prereq: ["pottery"], weight: 6, desc: "草药、接骨与隔离之法被系统记录，医馆能真正挽回生命。" },
+  { id: "astronomy", name: "历法与天文", domain: "craft", threshold: 2600, prereq: ["agriculture", "language"], weight: 6, desc: "观星定历，播种与祭祀有了准确的日子，文化凝聚力提升。" },
+  { id: "philosophy", name: "哲学与学派", domain: "social", threshold: 3000, prereq: ["writing"], weight: 7, desc: "学者们追问世界与人生的秩序，思想成为可传承的力量。" },
+  { id: "iron", name: "冶铁术", domain: "craft", threshold: 4200, prereq: ["bronze"], weight: 11, desc: "铁器比青铜更硬更廉价，农具、兵器与工具迎来革命。" },
+  { id: "coinage", name: "铸币术", domain: "craft", threshold: 2000, prereq: ["bronze"], weight: 6, desc: "统一形制的铸币让税收、工资与远距离贸易精确结算。" },
+  { id: "lawcode", name: "成文法典", domain: "social", threshold: 2600, prereq: ["writing"], weight: 7, desc: "律法刻上石碑公之于众，司法从首领的裁量变成制度。" },
+];
+export const advTechName = (id: string) =>
+  ADV_TECH_DEFS.find((t) => t.id === id)?.name ?? techName(id);
+
+const ACTION_ADV_TECH: Partial<Record<ActionKind, string[]>> = {
+  craft: ["bronze", "iron", "coinage"], ore: ["bronze", "iron"],
+  stone: ["masonry"], build: ["masonry", "wheel"],
+  farm: ["irrigation", "astronomy"], teach: ["writing", "philosophy", "lawcode"],
+  social: ["writing", "lawcode", "philosophy"],
+  research: ["bronze", "iron", "writing", "astronomy", "philosophy", "medicine"],
+  explore: ["sailing", "astronomy"], care: ["medicine"], fish: ["sailing"],
+  trade: ["coinage", "wheel", "sailing"], wood: ["wheel", "sailing"],
+  gather: ["medicine"], herd: ["wheel"],
+};
+
+export function hasAdv(tribe: Tribe, id: string, min = 22): boolean {
+  return (tribe.advTechs?.[id]?.m ?? 0) >= min;
+}
+function advPrereqMet(tribe: Tribe, def: AdvTechDef): boolean {
+  return def.prereq.every((pre) =>
+    ADV_TECH_DEFS.some((d) => d.id === pre) ? hasAdv(tribe, pre, 18) : hasTech(tribe, pre, 18));
+}
+function advMasteryScore(tribe: Tribe): number {
+  return ADV_TECH_DEFS.reduce((a, d) => a + (tribe.advTechs?.[d.id]?.m ?? 0), 0) /
+    Math.max(ADV_TECH_DEFS.length, 1);
+}
+
+export type BuildingKind = "housing" | "granary" | "workshop" | "market" | "road"
+  | "wall" | "school" | "hospital" | "port" | "admin" | "temple";
+export const BUILDING_LABELS: Record<BuildingKind, string> = {
+  housing: "住宅区", granary: "粮仓", workshop: "作坊", market: "市场",
+  road: "道路", wall: "城墙", school: "学校", hospital: "医馆",
+  port: "港口", admin: "官署", temple: "神庙",
+};
+interface BuildingDef {
+  cost: Partial<Store>; labor: number; prereq: string[]; minTier: number;
+  desc: string;
+}
+const BUILDING_DEFS: Record<BuildingKind, BuildingDef> = {
+  housing: { cost: { wood: 42, stone: 10, hide: 4 }, labor: 90, prereq: ["hut"], minTier: 0, desc: "成排的坚固住宅，容纳更多家庭" },
+  granary: { cost: { wood: 36, stone: 16 }, labor: 100, prereq: ["storage"], minTier: 1, desc: "国家储备与赈灾粮的归宿" },
+  workshop: { cost: { wood: 30, stone: 22, ore: 5 }, labor: 110, prereq: ["stoneTools"], minTier: 1, desc: "工匠聚集，工具与器物产量提升" },
+  market: { cost: { wood: 30, hide: 8 }, labor: 90, prereq: [], minTier: 1, desc: "固定市集，商队与价格在此汇聚" },
+  road: { cost: { stone: 26, wood: 10 }, labor: 120, prereq: [], minTier: 1, desc: "驿道连接聚落，运输与商队加速" },
+  wall: { cost: { stone: 95, wood: 22 }, labor: 260, prereq: ["stoneTools"], minTier: 2, desc: "城墙守护居民与仓库" },
+  school: { cost: { wood: 46, hide: 6 }, labor: 130, prereq: ["language"], minTier: 1, desc: "孩童与学徒在此系统学习技艺" },
+  hospital: { cost: { wood: 36, hide: 10 }, labor: 120, prereq: ["pottery"], minTier: 1, desc: "医者集中照料病人与产妇" },
+  port: { cost: { wood: 62, stone: 20 }, labor: 180, prereq: ["fishing"], minTier: 1, desc: "码头与船坞，海路贸易的门户" },
+  admin: { cost: { wood: 52, stone: 38 }, labor: 190, prereq: [], minTier: 2, desc: "官员办公、档案与税收的中枢" },
+  temple: { cost: { stone: 62, wood: 26 }, labor: 210, prereq: ["fire"], minTier: 2, desc: "祭祀与庆典的中心，凝聚人心" },
+};
+
+export interface UrbanProject {
+  kind: BuildingKind; phase: "plan" | "transport" | "build";
+  progress: number; needed: number;
+  cost: Partial<Store>; paid: Partial<Store>;
+  startedYear: number; stalled: boolean;
+}
+export interface UrbanState {
+  tier: number; industry: string;
+  buildings: Record<string, number>;
+  project: UrbanProject | null;
+  sanitation: number; infra: number; density: number;
+}
+function emptyUrban(): UrbanState {
+  return { tier: 0, industry: "自给自足", buildings: {}, project: null, sanitation: 40, infra: 0, density: 0 };
+}
+
+export interface Official {
+  role: string; residentId: number; name: string; since: number; competence: number;
+}
+export interface Law {
+  id: number; domain: string; name: string; strictness: number;
+  enactedYear: number; revisedYear: number; origin: string;
+}
+export interface RulerRecord {
+  residentId: number; name: string; house: string;
+  fromYear: number; toYear: number | null; how: string; note: string;
+}
+export interface Nation {
+  id: number; name: string;
+  flag: { color: string; symbol: string; pattern: string };
+  civId: number; tribeIds: number[];
+  capitalTribeId: number; capitalName: string;
+  foundedYear: number; alive: boolean; diedYear: number | null;
+  polity: PolityKind;
+  rulerId: number | null; rulerName: string; rulerSince: number;
+  dynasty: string; dynastySince: number; heirId: number | null;
+  ideology: string; goal: string;
+  officials: Official[];
+  legitimacy: number; stability: number; satisfaction: number;
+  taxRate: number; treasury: number; reserves: Store;
+  currencyKind: "none" | "commodity" | "metal"; currencyName: string;
+  coinSupply: number; priceLevel: number; inflation: number; wage: number;
+  output: number; outputTrend: number; prevStoreValue: number;
+  budget: { income: number; infra: number; military: number; relief: number; admin: number };
+  laws: Law[]; court: { cases: number; resolved: number; backlog: number };
+  strata: { noble: number; official: number; commoner: number };
+  pop: number; landCells: number;
+  vassalOf: number | null; federationId: number | null;
+  crisisYears: number; declineYears: number;
+  history: string[]; rulers: RulerRecord[]; foundingNote: string;
+}
+export interface StateRelation {
+  a: number; b: number; score: number; trust: number; grievance: number;
+  tradePact: boolean; borderPact: boolean; alliance: boolean;
+  envoyYear: number; mem: string[];
+}
+export interface Federation {
+  id: number; name: string; memberIds: number[]; foundedYear: number; alive: boolean;
+}
+export interface ChronicleEntry {
+  id: number; year: number; kind: string; text: string;
+}
+
+function nationById(s: WorldState, id: number | null | undefined): Nation | undefined {
+  if (id == null) return undefined;
+  return (s.states ?? []).find((n) => n.id === id && n.alive);
+}
+export function stateOfTribe(s: WorldState, tribe: Tribe): Nation | undefined {
+  return nationById(s, tribe.stateId);
+}
+function addChronicle(s: WorldState, kind: string, text: string) {
+  if (!Array.isArray(s.chronicle)) s.chronicle = [];
+  s.chronicle.push({ id: s.nextId++, year: s.year, kind, text });
+  if (s.chronicle.length > 240) s.chronicle.splice(0, s.chronicle.length - 240);
+}
+function nationHistory(n: Nation, text: string) {
+  n.history.push(text);
+  if (n.history.length > 26) n.history.splice(0, n.history.length - 26);
+}
+function stateRelBetween(s: WorldState, a: number, b: number): StateRelation {
+  const lo = Math.min(a, b), hi = Math.max(a, b);
+  let rel = (s.stateRelations ?? []).find((d) => d.a === lo && d.b === hi);
+  if (!rel) {
+    // seed from the lived relations between member tribes
+    const na = nationById(s, lo), nb = nationById(s, hi);
+    let score = 0, trust = 16, grievance = 0, count = 0;
+    if (na && nb) {
+      for (const ta of na.tribeIds) for (const tb of nb.tribeIds) {
+        const tr = (s.diplomacy ?? []).find((d) =>
+          (d.a === Math.min(ta, tb) && d.b === Math.max(ta, tb)));
+        if (tr) { score += tr.score; trust += tr.trust; grievance += tr.grievance; count++; }
+      }
+    }
+    rel = {
+      a: lo, b: hi,
+      score: count ? Math.round(score / count) : 0,
+      trust: count ? Math.round(trust / (count + 1)) : 16,
+      grievance: count ? Math.round(grievance / count) : 0,
+      tradePact: false, borderPact: false, alliance: false, envoyYear: 0, mem: [],
+    };
+    if (!Array.isArray(s.stateRelations)) s.stateRelations = [];
+    s.stateRelations.push(rel);
+  }
+  return rel;
+}
+function statesAllied(s: WorldState, a: number | null, b: number | null): boolean {
+  if (a == null || b == null || a === b) return false;
+  const rel = (s.stateRelations ?? []).find((d) =>
+    (d.a === Math.min(a, b) && d.b === Math.max(a, b)));
+  if (rel?.alliance) return true;
+  const na = nationById(s, a), nb = nationById(s, b);
+  if (na && nb && na.federationId != null && na.federationId === nb.federationId) return true;
+  if (na?.vassalOf === b || nb?.vassalOf === a) return true;
+  return false;
+}
+function stateTradePact(s: WorldState, a: number | null, b: number | null): boolean {
+  if (a == null || b == null) return false;
+  if (a === b) return true; // internal trade of one state
+  const rel = (s.stateRelations ?? []).find((d) =>
+    (d.a === Math.min(a, b) && d.b === Math.max(a, b)));
+  return !!rel?.tradePact;
+}
+function figureRoleType(p: Resident, wasRuler: boolean): string {
+  if (wasRuler || p.job === "leader") return "君主";
+  if (p.job === "official") return "政治家";
+  if (p.job === "merchant") return "商人";
+  if (p.job === "scholar" || (p.deeds ?? []).some((d) => d.includes("发明"))) return "科学家";
+  if ((p.pers?.wise ?? 50) > 68 && p.job === "elder") return "哲学家";
+  if (p.job === "healer" || p.job === "explorer") return "文化名人";
+  return "历史人物";
+}
+function detachTribeFromState(s: WorldState, tribe: Tribe, _reason: string) {
+  const nation = nationById(s, tribe.stateId);
+  if (nation) {
+    nation.tribeIds = nation.tribeIds.filter((id) => id !== tribe.id);
+    if (nation.capitalTribeId === tribe.id) {
+      const next = nation.tribeIds
+        .map((id) => tribeById(s, id)).filter((t): t is Tribe => !!t && t.alive)
+        .sort((a, b) => tribePopOf(tribeMembers(s, b.id)) - tribePopOf(tribeMembers(s, a.id)))[0];
+      if (next) { nation.capitalTribeId = next.id; nation.capitalName = next.cityName; }
+    }
+  }
+  tribe.stateId = null;
+  tribe.indepPressure = 0;
+}
+
+/** Migrate an old save into the state layer in place: advanced techniques are
+ *  seeded from the civilization's recorded knowledge, cities from the
+ *  buildings that actually stand, era scores from current conditions. The
+ *  world, its people and its history are preserved. */
+function ensureStateLayer(s: WorldState, r?: Rng): boolean {
+  if (!Array.isArray(s.states)) s.states = [];
+  if (!Array.isArray(s.stateRelations)) s.stateRelations = [];
+  if (!Array.isArray(s.federations)) s.federations = [];
+  if (!Array.isArray(s.chronicle)) s.chronicle = [];
+  let changed = false;
+  for (const civ of s.civs) {
+    if (civ.eraIdx == null) { civ.eraIdx = 0; changed = true; }
+    if (civ.eraScore == null) civ.eraScore = 0;
+    if (!civ.eraParts) civ.eraParts = { tech: 0, prod: 0, pop: 0, econ: 0, culture: 0, inst: 0 };
+  }
+  for (const tribe of s.tribes ?? []) {
+    if (!tribe.advTechs) { tribe.advTechs = {}; changed = true; }
+    if (!tribe.urban) { tribe.urban = emptyUrban(); changed = true; }
+    if (tribe.stateId === undefined) tribe.stateId = null;
+    if (tribe.stateStreak == null) tribe.stateStreak = 0;
+    if (tribe.indepPressure == null) tribe.indepPressure = 0;
+    for (const st of tribe.settlements ?? []) {
+      if (st.tier == null) st.tier = st.pop >= 240 ? 2 : st.pop >= 140 ? 1 : 0;
+      if (!st.buildings) st.buildings = {};
+    }
+    // seed advanced knowledge from what the civilization already recorded
+    const civ = s.civs.find((c) => c.id === tribe.civId);
+    if (civ && tribe.alive) {
+      const seed = (id: string, m: number) => {
+        const def = ADV_TECH_DEFS.find((d) => d.id === id) as AdvTechDef;
+        const slot = tribe.advTechs[id] ?? { m: 0, xp: 0 };
+        if (slot.m < m) {
+          slot.m = m;
+          slot.xp = Math.max(slot.xp, Math.round(def.threshold * (m / 60)));
+          tribe.advTechs[id] = slot;
+          changed = true;
+        }
+      };
+      if (civ.tech >= 30 || civ.inventions.includes("青铜冶炼")) seed("bronze", 52);
+      if (civ.tech >= 62 || civ.inventions.includes("铁器锻造")) seed("iron", 46);
+      if (civ.tech >= 26 || civ.inventions.includes("文字雏形")) seed("writing", 44);
+      if (civ.tech >= 34 || civ.inventions.includes("车轮")) seed("wheel", 48);
+      if (civ.tech >= 40) seed("irrigation", 42);
+      if (civ.tech >= 48) seed("masonry", 44);
+      if (civ.tech >= 44 || civ.inventions.includes("帆船")) seed("sailing", 42);
+      if (civ.tech >= 56) seed("medicine", 40);
+      if (civ.tech >= 52 || civ.inventions.includes("历法")) seed("astronomy", 44);
+      if (civ.tech >= 96) seed("philosophy", 40);
+      if (civ.tech >= 70) seed("coinage", 42);
+      if (civ.tech >= 84) seed("lawcode", 40);
+    }
+    // cities from standing buildings
+    if (tribe.alive && !Object.keys(tribe.urban.buildings).length) {
+      const pop = tribePopOf(tribeMembers(s, tribe.id));
+      if (pop >= 170) {
+        tribe.urban.buildings.housing = Math.max(1, Math.floor(pop / 130));
+        if (tribe.fair || (tribe.market ?? 0) > 34) tribe.urban.buildings.market = 1;
+        if (tribe.buildings.storage >= 2) tribe.urban.buildings.granary = 1;
+        if (tribe.tools > 52) tribe.urban.buildings.workshop = 1;
+        changed = true;
+      }
+    }
+  }
+  for (const f of s.figures ?? []) {
+    if (f.evaluation == null) f.evaluation = clamp(38 + f.fame * 0.55, 5, 97);
+    if (!f.roleType) f.roleType = "历史人物";
+    if (!f.evalNote) f.evalNote = "同时代人的评价";
+  }
+  if ((s.stateVersion ?? 0) < 1) {
+    // chronicle opens with the major recorded past, not invented history
+    const major = (s.events ?? []).filter((e) =>
+      ["创世", "时代", "灭亡", "发现", "革命", "冲突"].includes(e.kind)).slice(-36);
+    for (const e of major) {
+      s.chronicle.push({ id: s.nextId++, year: e.year, kind: e.kind, text: e.title });
+    }
+    const rng = r ?? new Rng(s.rng);
+    judgeEras(s, rng, true);
+    for (const tribe of aliveTribes(s)) updateUrban(s, tribe);
+    s.stateVersion = 1;
+    if (!r) s.rng = rng.s;
+    return true;
+  }
+  return changed;
+}
+
+// ---- advanced technology discovery / mastery / loss ----
+function checkAdvTechDiscovery(s: WorldState, tribe: Tribe, members: Resident[]) {
+  if (!tribe.advTechs) tribe.advTechs = {};
+  for (const def of ADV_TECH_DEFS) {
+    let slot = tribe.advTechs[def.id];
+    if (!slot) { slot = { m: 0, xp: 0 }; tribe.advTechs[def.id] = slot; }
+    if (slot.m >= 22 || slot.xp < def.threshold) continue;
+    if (!advPrereqMet(tribe, def)) continue;
+    // physical possibility here, as with primitive techs
+    if (def.id === "bronze" && tribe.store.ore < 2 &&
+        !nearestNodes(s, tribe, "ore", 11).length) continue;
+    if (def.id === "sailing" && !nearestNodes(s, tribe, "fish", 9).length) continue;
+    if (def.id === "irrigation" && tribe.buildings.farms === 0) continue;
+    if (def.id === "coinage" && tribe.store.ore < 4) continue;
+    const discoverer = [...members.filter((p) => p.age >= 14)].sort((a, b) =>
+      (b.skills[def.domain] + (b.pers?.curious ?? 50) * 0.34 + (b.pers?.wise ?? 50) * 0.24) -
+      (a.skills[def.domain] + (a.pers?.curious ?? 50) * 0.34 + (a.pers?.wise ?? 50) * 0.24))[0];
+    slot.m = 26;
+    if (discoverer) {
+      if (!discoverer.techs.includes(def.id)) discoverer.techs.push(def.id);
+      residentLog(discoverer, `${s.year}年，在反复实践中摸索出了「${def.name}」。`);
+      discoverer.fame = clamp((discoverer.fame ?? 0) + 16 * (1 - (discoverer.fame ?? 0) / 135), 0, 100);
+      addDeed(discoverer, `${s.year}年发明${def.name}`);
+      addMem(discoverer, `${s.year}年摸索出${def.name}，匠人与学者开始向我请教`);
+      const inventions = (discoverer.deeds ?? []).filter((d) => d.includes("发明")).length;
+      if (inventions >= 2 && !discoverer.title) discoverer.title = "发明家";
+      if (def.id === "philosophy" && !discoverer.title) discoverer.title = "思想家";
+    }
+    const civ = s.civs.find((c) => c.id === tribe.civId);
+    if (civ && !civ.inventions.includes(def.name)) civ.inventions.push(def.name);
+    addEvent(s, "科技", `${tribe.name}掌握了${def.name}`,
+      `${discoverer ? `${discoverer.name}（${SKILL_LABELS[def.domain]}${discoverer.skills[def.domain].toFixed(0)}）` : "族中的匠人"}` +
+      `在长期实践中积累经验，终于掌握${def.name}。${def.desc}`,
+      tribe.civId);
+    if (["bronze", "iron", "writing"].includes(def.id)) {
+      addChronicle(s, "科技", `${tribe.name}掌握${def.name}`);
+    }
+    tribe.morale = clamp(tribe.morale + 5, 0, 100);
+  }
+  // mastery follows living knowers; writing preserves what people forget
+  const adults = members.filter((p) => p.age >= 13);
+  for (const def of ADV_TECH_DEFS) {
+    const slot = tribe.advTechs[def.id];
+    if (!slot || slot.m < 22) continue;
+    const knowers = adults.filter((p) => p.techs.includes(def.id)).length;
+    const target = adults.length ? clamp(30 + (knowers / adults.length) * 70, 30, 100) : slot.m;
+    slot.m = r1(slot.m + (target - slot.m) * 0.4);
+    if (knowers === 0) {
+      slot.m = r1(slot.m - (hasAdv(tribe, "writing") ? 1.6 : 6.5));
+      if (slot.m < 12) {
+        slot.m = 0; slot.xp = def.threshold * 0.35;
+        addEvent(s, "科技", `${tribe.name}失传了${def.name}`,
+          `最后掌握${def.name}的匠人离世，${hasAdv(tribe, "writing") ? "残存的记录也无人能解" : "又没有文字记录"}，技艺就此中断，只能在劳动中重新摸索。`,
+          tribe.civId);
+        addChronicle(s, "科技", `${tribe.name}失传${def.name}，文明出现倒退`);
+      }
+    }
+  }
+}
+
+// ---- cities: tiers, industry, sanitation, planned construction ----
+function coastalTribe(s: WorldState, tribe: Tribe): boolean {
+  for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
+    const x = ((Math.round(tribe.x) + dx) % W + W) % W;
+    const y = Math.round(tribe.y) + dy;
+    if (y < 0 || y >= H) continue;
+    const b = biomeAt(s, x, y);
+    if (b === "sea" || b === "beach") return true;
+  }
+  return false;
+}
+function updateUrban(s: WorldState, tribe: Tribe) {
+  if (!tribe.urban) tribe.urban = emptyUrban();
+  const u = tribe.urban;
+  const pop = tribePopOf(tribeMembers(s, tribe.id));
+  const buildingTotal = Object.values(u.buildings).reduce((a, b) => a + b, 0);
+  const nation = stateOfTribe(s, tribe);
+  const isCapital = nation?.capitalTribeId === tribe.id;
+  let tier = 0;
+  if (pop >= 150 && tribe.buildings.huts >= 14) tier = 1;
+  if (pop >= 255 && (u.buildings.market || u.buildings.workshop || tribe.fair)) tier = 2;
+  if (pop >= 365 && u.buildings.admin && (u.buildings.market ?? 0) >= 1) tier = 3;
+  if (isCapital && pop >= 295 && (u.buildings.admin ?? 0) >= 1) tier = 4;
+  // decline is real: a shrunken city loses its rank (with hysteresis)
+  if (pop < 105) tier = Math.min(tier, 0);
+  else if (pop < 185) tier = Math.min(tier, 1);
+  else if (pop < 270 && !isCapital) tier = Math.min(tier, 2);
+  if (tier !== u.tier) {
+    const grew = tier > u.tier;
+    u.tier = tier;
+    if (pop > 60 && s.year > 2) {
+      addEvent(s, "城市", `${tribe.cityName}${grew ? "升为" : "降为"}${CITY_TIER_LABELS[tier]}`,
+        grew
+          ? `${tribe.cityName}人口约${Math.round(pop)}，${buildingTotal}座公共建筑矗立其间，${tribe.name}的聚落正式成为${CITY_TIER_LABELS[tier]}。`
+          : `${tribe.cityName}人口萎缩至约${Math.round(pop)}，街道冷清，它退回了${CITY_TIER_LABELS[tier]}的规模。`,
+        tribe.civId);
+      if (tier >= 3) addChronicle(s, "城市", `${tribe.cityName}成为${CITY_TIER_LABELS[tier]}`);
+    }
+  }
+  // industry from geography, specialty and what actually stands here
+  u.industry =
+    (u.buildings.port ?? 0) > 0 && (tribe.market ?? 0) > 42 ? "港口商业"
+    : (u.buildings.school ?? 0) + (u.buildings.temple ?? 0) >= 2 ? "文化中心"
+    : (u.buildings.workshop ?? 0) >= 2 || tribe.specialty?.includes("矿石") ? "工业"
+    : (u.buildings.market ?? 0) >= 2 || (tribe.market ?? 0) > 58 ? "商业"
+    : tribe.buildings.farms >= 6 || tribe.specialty?.includes("谷物") ? "农业"
+    : tribe.buildings.pens >= 3 ? "牧业"
+    : tribe.specialty?.includes("渔") ? "渔业" : "自给自足";
+  const housingCap = Math.max(housingCapacity(tribe), 1);
+  u.density = r1(pop / housingCap * 100) / 100;
+  u.sanitation = clamp(
+    34 + clamp(tribe.store.water / Math.max(pop, 1), 0, 1.6) * 13 +
+    (u.buildings.hospital ?? 0) * 13 + (hasTech(tribe, "pottery") ? 7 : 0) +
+    (hasAdv(tribe, "medicine") ? 9 : 0) +
+    clamp(housingCap / Math.max(pop, 1), 0, 1.2) * 12 -
+    Math.max(0, u.density - 1) * 26, 3, 97);
+  u.infra = clamp((u.buildings.road ?? 0) * 17 + (u.buildings.admin ?? 0) * 15 +
+    (u.buildings.granary ?? 0) * 10 + (u.buildings.market ?? 0) * 10 +
+    (u.buildings.port ?? 0) * 13 + (u.buildings.wall ?? 0) * 6, 0, 100);
+  // settlements share the same ladder
+  for (const st of tribe.settlements ?? []) {
+    if (!st.buildings) st.buildings = {};
+    let stTier = st.pop >= 300 && (st.buildings.market || st.buildings.admin) ? 3
+      : st.pop >= 230 ? 2 : st.pop >= 135 ? 1 : 0;
+    if (st.pop < 95) stTier = Math.min(stTier, 0);
+    st.tier = stTier;
+  }
+}
+
+function buildingCap(tribe: Tribe, kind: BuildingKind, pop: number): number {
+  const tier = tribe.urban?.tier ?? 0;
+  switch (kind) {
+    case "housing": return Math.ceil(pop / 85) + 1;
+    case "road": return 1 + tier;
+    case "market": case "workshop": case "granary": return 1 + Math.floor(tier / 2) + (pop > 420 ? 1 : 0);
+    case "school": case "hospital": return 1 + (tier >= 3 ? 1 : 0);
+    default: return 1;
+  }
+}
+function chooseUrbanProject(s: WorldState, tribe: Tribe, pop: number): BuildingKind | null {
+  const u = tribe.urban;
+  const nation = stateOfTribe(s, tribe);
+  const isCapital = nation?.capitalTribeId === tribe.id;
+  const sick = tribeMembers(s, tribe.id).filter((p) => p.sick > 0).length;
+  const needs: [BuildingKind, number][] = [
+    ["housing", housingCapacity(tribe) < pop * 1.02 ? 90 : 12],
+    ["granary", tribe.store.food > pop * 2.4 || nation ? 52 : 18],
+    ["market", (tribe.market ?? 0) > 26 || tribe.fair ? 58 + (tribe.market ?? 0) * 0.3 : 14],
+    ["workshop", tribe.tools < 66 || hasAdv(tribe, "bronze") ? 54 : 20],
+    ["school", knownTechCount(tribe) >= 8 ? 46 + advMasteryScore(tribe) * 0.4 : 8],
+    ["hospital", sick > 4 || pop > 300 ? 50 : 16],
+    ["road", (tribe.settlements?.length ?? 0) > 0 || nation ? 48 : 12],
+    ["wall", (tribe.warExhaustion ?? 0) > 14 || isCapital ? 56 : 10],
+    ["admin", nation ? (isCapital ? 92 : 62) : 6],
+    ["temple", (tribe.culture?.cohesion ?? 50) > 52 && pop > 290 ? 40 : 8],
+    ["port", coastalTribe(s, tribe) && (tribe.market ?? 0) > 24 ? 60 : 0],
+  ];
+  let best: BuildingKind | null = null, bestScore = 34;
+  for (const [kind, score] of needs) {
+    const def = BUILDING_DEFS[kind];
+    if ((u.buildings[kind] ?? 0) >= buildingCap(tribe, kind, pop)) continue;
+    if (u.tier < def.minTier && !(kind === "admin" && isCapital) &&
+        !(kind === "housing")) continue;
+    if (!def.prereq.every((pre) =>
+      ADV_TECH_DEFS.some((d) => d.id === pre) ? hasAdv(tribe, pre, 16) : hasTech(tribe, pre, 16))) continue;
+    if (kind === "admin" && !nation && !hasAdv(tribe, "writing")) continue;
+    if (kind === "wall" && !hasAdv(tribe, "masonry") && tribe.store.stone < 130) continue;
+    if (score > bestScore) { bestScore = score; best = kind; }
+  }
+  return best;
+}
+
+/** Construction is a real pipeline: planning, hauling materials out of the
+ *  store (carriers limited by roads/ports/builders), then building with
+ *  builder labour. Shortages stall the site; nothing appears for free. */
+function tickUrbanSeason(s: WorldState, r: Rng, tribe: Tribe) {
+  updateUrban(s, tribe);
+  const u = tribe.urban;
+  const pop = tribePopOf(tribeMembers(s, tribe.id));
+  if (pop < 120 && !stateOfTribe(s, tribe)) return;
+  if (!u.project) {
+    if (s.seasonCount % 2 !== 0) return; // councils meet every other season
+    const kind = chooseUrbanProject(s, tribe, pop);
+    if (!kind) return;
+    const def = BUILDING_DEFS[kind];
+    u.project = {
+      kind, phase: "plan", progress: 0, needed: def.labor,
+      cost: { ...def.cost }, paid: {}, startedYear: s.year, stalled: false,
+    };
+    const nation = stateOfTribe(s, tribe);
+    addEvent(s, "建设", `${tribe.cityName}规划兴建${BUILDING_LABELS[kind]}`,
+      `${nation ? `${nation.name}的工务官` : `${tribe.name}的长者`}勘定地基：${BUILDING_DEFS[kind].desc}。` +
+      `需运入${Object.entries(def.cost).map(([k, v]) => `${v}份${RESOURCE_LABELS[k as ResourceKind]}`).join("、")}，材料齐备后才动工。`,
+      tribe.civId);
+    return;
+  }
+  const proj = u.project;
+  const builders = tribe.labor.build ?? 0;
+  if (proj.phase === "plan") { proj.phase = "transport"; return; }
+  if (proj.phase === "transport") {
+    const nation = stateOfTribe(s, tribe);
+    let capacity = 16 + (u.buildings.road ?? 0) * 9 + (u.buildings.port ?? 0) * 11 +
+      builders * 1.5 + (hasAdv(tribe, "wheel") ? 12 : 0);
+    // the treasury hires carriers: currency becomes wages, wages become hauling
+    if (nation && nation.treasury > 30 && nation.currencyKind !== "none") {
+      const hire = Math.min(nation.treasury * 0.04, 26);
+      nation.treasury -= hire;
+      capacity += hire * 0.7;
+      const carriers = tribeMembers(s, tribe.id)
+        .filter((p) => p.age >= 16 && p.age < 55).slice(0, 8);
+      for (const c of carriers) c.goods = r1((c.goods ?? 0) + hire / Math.max(carriers.length, 1));
+    }
+    let remaining = 0;
+    for (const [k, v] of Object.entries(proj.cost)) {
+      const kind = k as ResourceKind;
+      const owed = (v as number) - (proj.paid[kind] ?? 0);
+      if (owed <= 0) continue;
+      const move = Math.min(owed, tribe.store[kind], capacity);
+      tribe.store[kind] -= move;
+      proj.paid[kind] = (proj.paid[kind] ?? 0) + move;
+      capacity -= move;
+      remaining += owed - move;
+    }
+    const wasStalled = proj.stalled;
+    proj.stalled = remaining > 0.5 && capacity <= 0.5;
+    if (proj.stalled && !wasStalled && r.chance(0.5)) {
+      addEvent(s, "建设", `${tribe.cityName}的${BUILDING_LABELS[proj.kind]}工地停工待料`,
+        `仓库里凑不齐材料，${BUILDING_LABELS[proj.kind]}的地基上堆着半截木石。族人被派去加紧采集与采石。`,
+        tribe.civId);
+    }
+    if (remaining <= 0.5) {
+      proj.phase = "build";
+      addEvent(s, "建设", `${tribe.cityName}的${BUILDING_LABELS[proj.kind]}材料齐备`,
+        `木石粮草已运抵工地，建筑师带着工匠正式动工。`, tribe.civId);
+    }
+    return;
+  }
+  // build phase: builder labour, administration and tools decide the pace
+  const pace = Math.max(1.2, builders * 2.5) *
+    (1 + (u.buildings.admin ?? 0) * 0.12 + tribe.tools / 320) *
+    (tribe.envFx?.hazard ? 0.55 : 1);
+  proj.progress += pace;
+  if (proj.progress >= proj.needed) {
+    u.buildings[proj.kind] = (u.buildings[proj.kind] ?? 0) + 1;
+    const nation = stateOfTribe(s, tribe);
+    addEvent(s, "建设", `${tribe.cityName}建成${BUILDING_LABELS[proj.kind]}`,
+      `历经规划、运输与施工，${BUILDING_LABELS[proj.kind]}在${tribe.cityName}落成（共${u.buildings[proj.kind]}座）。${BUILDING_DEFS[proj.kind].desc}。` +
+      `${nation ? `这是${nation.name}财政与劳力共同支撑的工程。` : ""}`,
+      tribe.civId);
+    if (proj.kind === "admin" || proj.kind === "wall" || proj.kind === "temple") {
+      addChronicle(s, "城市", `${tribe.cityName}建成${BUILDING_LABELS[proj.kind]}`);
+    }
+    if (proj.kind === "market") tribe.market = clamp((tribe.market ?? 0) + 9, 0, 100);
+    if (proj.kind === "school") tribe.culture && (tribe.culture.cohesion =
+      clamp(tribe.culture.cohesion + 2, 5, 100));
+    u.project = null;
+    updateUrban(s, tribe);
+  }
+}
+
+// ---- state founding readiness: five dimensions, sustained ----
+export interface Readiness {
+  pop: number; econ: number; land: number; gov: number; tech: number;
+  total: number; popCount: number; qualifies: boolean;
+}
+export function readinessOf(s: WorldState, tribes: Tribe[]): Readiness {
+  const pops = tribes.map((t) => tribePopOf(tribeMembers(s, t.id)));
+  const popCount = pops.reduce((a, b) => a + b, 0);
+  const pop = clamp(26 + Math.log10(Math.max(popCount, 10) / 110) * 54, 0, 100);
+  const storeValue = tribes.reduce((a, t) =>
+    a + STORE_KINDS.reduce((x, k) => x + t.store[k] * BASE_PRICE[k], 0), 0);
+  const marketAvg = tribes.reduce((a, t) => a + (t.market ?? 0), 0) / Math.max(tribes.length, 1);
+  const tradeTrips = (s.routes ?? []).filter((rt) =>
+    tribes.some((t) => t.id === rt.a || t.id === rt.b))
+    .reduce((a, rt) => a + rt.trips, 0);
+  const econ = clamp(storeValue / Math.max(popCount, 1) / 14 * 60 +
+    marketAvg * 0.3 + Math.min(12, tradeTrips * 0.7), 0, 100);
+  const landCells = tribes.reduce((a, t) => a + (t.landCells ?? 0), 0);
+  const land = clamp(landCells / 4.1, 0, 100);
+  const govBonus = Math.max(...tribes.map((t) =>
+    t.gov === "hereditary" ? 13 : t.gov === "council" ? 11 : t.gov === "chiefdom" ? 9 : 5));
+  const gov = clamp(
+    tribes.reduce((a, t) => a + (t.legitimacy ?? 50), 0) / Math.max(tribes.length, 1) * 0.55 +
+    (100 - tribes.reduce((a, t) => a + (t.unrest ?? 25), 0) / Math.max(tribes.length, 1)) * 0.3 +
+    govBonus + Math.max(0, ...tribes.map((t) => (t.urban?.buildings.admin ?? 0) * 6)), 0, 100);
+  const primMast = Math.max(0, ...tribes.map((t) =>
+    TECH_DEFS.reduce((a, d) => a + (t.techs[d.id]?.m ?? 0), 0) / TECH_DEFS.length));
+  const tech = clamp(primMast * 0.62 + Math.max(0, ...tribes.map(advMasteryScore)) * 0.55, 0, 100);
+  const total = pop * 0.24 + econ * 0.2 + land * 0.16 + gov * 0.18 + tech * 0.22;
+  const qualifies = popCount >= 300 && total >= 57 &&
+    pop >= 40 && econ >= 40 && land >= 36 && gov >= 42 && tech >= 40;
+  return { pop, econ, land, gov, tech, total, popCount, qualifies };
+}
+
+// ---- founding, officials, succession ----
+const OFFICIAL_ROLES: { role: string; skill: SkillKind; pers: PersKey }[] = [
+  { role: "财政官", skill: "social", pers: "greedy" },
+  { role: "军事官", skill: "hunt", pers: "brave" },
+  { role: "司法官", skill: "social", pers: "wise" },
+  { role: "工务官", skill: "build", pers: "diligent" },
+  { role: "外交官", skill: "social", pers: "curious" },
+  { role: "学官", skill: "craft", pers: "wise" },
+];
+function stateMembers(s: WorldState, n: Nation): Resident[] {
+  return s.residents.filter((p) => p.tribeId != null && n.tribeIds.includes(p.tribeId));
+}
+function appointOfficials(s: WorldState, r: Rng, n: Nation, announce: boolean) {
+  const members = stateMembers(s, n).filter((p) =>
+    p.age >= 20 && p.age <= 68 && p.sick === 0 && p.id !== n.rulerId);
+  const taken = new Set(n.officials.map((o) => o.residentId));
+  for (const spec of OFFICIAL_ROLES) {
+    const current = n.officials.find((o) => o.role === spec.role);
+    const holder = current ? s.residents.find((p) => p.id === current.residentId) : undefined;
+    if (holder && holder.age <= 74 && holder.tribeId != null &&
+        n.tribeIds.includes(holder.tribeId)) continue;
+    if (current) {
+      n.officials = n.officials.filter((o) => o !== current);
+      taken.delete(current.residentId);
+    }
+    const candidates = members.filter((p) => !taken.has(p.id));
+    if (!candidates.length) continue;
+    const pick = [...candidates].sort((a, b) =>
+      (b.skills[spec.skill] + (b.pers?.[spec.pers] ?? 50) * 0.42 + (b.fame ?? 0) * 0.5 +
+        (b.rank ?? 50) * 0.16 + r.range(0, 6)) -
+      (a.skills[spec.skill] + (a.pers?.[spec.pers] ?? 50) * 0.42 + (a.fame ?? 0) * 0.5 +
+        (a.rank ?? 50) * 0.16 + r.range(0, 6)))[0] as Resident;
+    const competence = clamp(pick.skills[spec.skill] * 0.62 +
+      (pick.pers?.wise ?? 50) * 0.24 + (pick.jobXp ?? 0) * 0.14, 5, 98);
+    n.officials.push({
+      role: spec.role, residentId: pick.id, name: pick.name,
+      since: s.year, competence: Math.round(competence),
+    });
+    taken.add(pick.id);
+    if (pick.job !== "leader") pick.job = "official";
+    pick.fame = clamp((pick.fame ?? 0) + 5, 0, 100);
+    addMem(pick, `${s.year}年被任命为${n.name}${spec.role}`);
+    if (announce && r.chance(0.4)) {
+      addEvent(s, "国家", `${pick.name}出任${n.name}${spec.role}`,
+        `${n.rulerName}任命${pick.house}${pick.name}（${pick.age.toFixed(0)}岁）为${spec.role}，其能力将真实影响${spec.role === "财政官" ? "税收效率" : spec.role === "司法官" ? "司法公正" : spec.role === "工务官" ? "工程进度" : spec.role === "外交官" ? "外交成败" : spec.role === "军事官" ? "军力与治安" : "教育与知识传承"}。`,
+        n.civId);
+    }
+  }
+}
+function officialCompetence(n: Nation, role: string): number {
+  return n.officials.find((o) => o.role === role)?.competence ?? 38;
+}
+function rulerIdeology(p: Resident): { ideology: string; goal: string } {
+  const pers = p.pers ?? ({} as Record<PersKey, number>);
+  if ((pers.ambitious ?? 50) > 66 && (pers.brave ?? 50) > 58)
+    return { ideology: "开疆拓土", goal: "让旗帜插上更远的土地" };
+  if ((pers.greedy ?? 50) > 64)
+    return { ideology: "富国强商", goal: "让国库与市集一同充盈" };
+  if ((pers.wise ?? 50) > 66)
+    return { ideology: "崇文重教", goal: "让知识与律法治理国家" };
+  if ((pers.loyal ?? 50) > 66)
+    return { ideology: "守成安民", goal: "让百姓安居、边境无事" };
+  return { ideology: "务实治国", goal: "在稳定中求发展" };
+}
+function setRuler(s: WorldState, r: Rng, n: Nation, ruler: Resident, how: string) {
+  const prev = n.rulers[n.rulers.length - 1];
+  if (prev && prev.toYear == null) prev.toYear = s.year;
+  const newDynasty = n.dynasty !== "" && ruler.house !== n.dynasty &&
+    (n.polity === "monarchy" || n.polity === "aristocracy");
+  n.rulerId = ruler.id;
+  n.rulerName = ruler.name;
+  n.rulerSince = s.year;
+  if (newDynasty) {
+    addEvent(s, "王朝", `${n.name}王朝更替：${ruler.house}取代${n.dynasty}`,
+      `${n.dynasty}的统治终结，${ruler.house}${ruler.name}经${how}登上权力之巅，${n.name}进入${ruler.house}时代。旧臣与新贵都在重新站队。`,
+      n.civId);
+    addChronicle(s, "王朝", `${n.name}王朝更替，${ruler.house}取代${n.dynasty}`);
+    nationHistory(n, `${s.year}年王朝更替：${n.dynasty}→${ruler.house}`);
+    n.dynasty = ruler.house;
+    n.dynastySince = s.year;
+    n.legitimacy = clamp(n.legitimacy - 9, 0, 100);
+  } else if (!n.dynasty) {
+    n.dynasty = ruler.house;
+    n.dynastySince = s.year;
+  }
+  const { ideology, goal } = rulerIdeology(ruler);
+  n.ideology = ideology;
+  n.goal = goal;
+  n.rulers.push({
+    residentId: ruler.id, name: ruler.name, house: ruler.house,
+    fromYear: s.year, toYear: null, how,
+    note: `${ideology}，志在${goal}`,
+  });
+  if (n.rulers.length > 40) n.rulers.splice(0, n.rulers.length - 40);
+  ruler.job = "leader";
+  ruler.fame = clamp((ruler.fame ?? 0) + 12, 0, 100);
+  if (!ruler.title) {
+    ruler.title = n.polity === "monarchy" ? `${n.name}君主`
+      : n.polity === "republic" ? `${n.name}执政官` : `${n.name}领袖`;
+  }
+  addDeed(ruler, `${s.year}年经${how}成为${n.name}统治者`);
+  addMem(ruler, `${s.year}年成为${n.name}统治者，决意${goal}`);
+  residentLog(ruler, `${s.year}年，经${how}成为${n.name}统治者。`);
+  // heir for hereditary polities: eldest capable child of the ruler
+  const children = stateMembers(s, n).filter((p) =>
+    p.parentIds.includes(ruler.id) && p.age >= 14)
+    .sort((a, b) => (b.fame ?? 0) + (b.pers?.ambitious ?? 50) * 0.4 + b.age -
+      ((a.fame ?? 0) + (a.pers?.ambitious ?? 50) * 0.4 + a.age));
+  n.heirId = children[0]?.id ?? null;
+  appointOfficials(s, r, n, false);
+}
+function succession(s: WorldState, r: Rng, n: Nation) {
+  const members = stateMembers(s, n).filter((p) =>
+    p.age >= 17 && p.age <= 74 && p.sick === 0);
+  if (!members.length) return;
+  const capital = tribeById(s, n.capitalTribeId);
+  let ruler: Resident | undefined;
+  let how = "";
+  if (n.polity === "monarchy" && n.heirId != null && n.legitimacy > 26) {
+    ruler = members.find((p) => p.id === n.heirId);
+    if (ruler) how = "世袭继承";
+  }
+  if (!ruler && (n.polity === "republic" || n.polity === "aristocracy")) {
+    const pool = members.filter((p) =>
+      n.officials.some((o) => o.residentId === p.id) ||
+      (capital && p.id === capital.leaderId) || (p.rank ?? 50) > 78 ||
+      (p.fame ?? 0) > 34);
+    const scored = (pool.length ? pool : members).map((p) => ({
+      p,
+      score: leaderScore(s, capital ?? (tribeById(s, n.tribeIds[0] ?? -1) as Tribe), p) +
+        (p.rank ?? 50) * (n.polity === "aristocracy" ? 0.55 : 0.2) +
+        (n.officials.some((o) => o.residentId === p.id) ? 14 : 0) + r.range(0, 8),
+    })).sort((a, b) => b.score - a.score);
+    ruler = scored[0]?.p;
+    how = n.polity === "republic" ? "公民选举" : "贵族议会推举";
+  }
+  if (!ruler) {
+    const leaders = n.tribeIds.map((id) => tribeById(s, id))
+      .filter((t): t is Tribe => !!t && t.alive)
+      .map((t) => leaderOf(s, t)).filter((p): p is Resident => !!p);
+    ruler = [...(leaders.length ? leaders : members)].sort((a, b) =>
+      leaderScore(s, capital as Tribe, b) - leaderScore(s, capital as Tribe, a))[0];
+    how = n.polity === "alliance" ? "联盟推举" : n.polity === "citystate" ? "城邦推举" : "强者继位";
+  }
+  if (!ruler) return;
+  const prevName = n.rulerName;
+  setRuler(s, r, n, ruler, how);
+  addEvent(s, "王朝", `${ruler.name}成为${n.name}统治者`,
+    `${prevName ? `${prevName}的时代结束。` : ""}${ruler.house}${ruler.name}（${ruler.age.toFixed(0)}岁，智慧${(ruler.pers?.wise ?? 50).toFixed(0)}、野心${(ruler.pers?.ambitious ?? 50).toFixed(0)}、贪婪${(ruler.pers?.greedy ?? 50).toFixed(0)}）经${how}执掌${n.name}，理念是「${n.ideology}」。` +
+    `${n.heirId ? "继承人已被确立。" : "继承人尚未确立，宫廷暗流涌动。"}`,
+    n.civId);
+  addChronicle(s, "王朝", `${ruler.name}经${how}成为${n.name}统治者`);
+}
+
+function foundState(s: WorldState, r: Rng, tribes: Tribe[], readiness: Readiness): Nation {
+  const dominant = [...tribes].sort((a, b) =>
+    tribePopOf(tribeMembers(s, b.id)) - tribePopOf(tribeMembers(s, a.id)))[0] as Tribe;
+  const civ = s.civs.find((c) => c.id === dominant.civId) as Civ;
+  const marketAvg = tribes.reduce((a, t) => a + (t.market ?? 0), 0) / tribes.length;
+  let polity: PolityKind;
+  if (tribes.length >= 3 && dominant.gov !== "hereditary") polity = "alliance";
+  else if (dominant.gov === "hereditary" || dominant.gov === "chiefdom") polity = "monarchy";
+  else if (dominant.gov === "council" && dominant.inequality > 0.42 && marketAvg > 40) polity = "aristocracy";
+  else if (hasAdv(dominant, "writing") && marketAvg > 44) polity = "republic";
+  else if (tribes.length === 1) polity = "citystate";
+  else polity = "alliance";
+  const root = dominant.cityName.replace(/(城|港|镇|都|堡|湾|原|丘|泽|崖)$/, "") ||
+    dominant.name.replace(/部落$/, "");
+  const suffix = polity === "monarchy" ? "王国" : polity === "citystate" ? "城邦"
+    : polity === "republic" ? "共和国" : polity === "aristocracy" ? "议会国" : "联盟";
+  const name = `${root}${suffix}`;
+  const totemSymbol: Record<string, string> = {
+    "海龟": "⚓", "巨鲸": "⚓", "太阳与骆驼": "☀", "雪狼": "☾", "山鹰": "▲",
+    "白鹤": "✦", "黑熊": "◆", "羚羊": "❀", "野马": "♞", "向日葵": "☀",
+  };
+  const nation: Nation = {
+    id: s.nextId++, name,
+    flag: {
+      color: civ.color,
+      symbol: totemSymbol[dominant.culture?.totem ?? ""] ?? civ.symbol,
+      pattern: polity === "monarchy" ? "王冠纹" : polity === "republic" ? "横条纹"
+        : polity === "alliance" ? "环纹" : polity === "aristocracy" ? "菱格纹" : "城墙纹",
+    },
+    civId: dominant.civId, tribeIds: tribes.map((t) => t.id),
+    capitalTribeId: dominant.id, capitalName: dominant.cityName,
+    foundedYear: s.year, alive: true, diedYear: null, polity,
+    rulerId: null, rulerName: "", rulerSince: s.year,
+    dynasty: "", dynastySince: s.year, heirId: null,
+    ideology: "", goal: "", officials: [],
+    legitimacy: clamp(46 + readiness.gov * 0.32, 20, 88),
+    stability: clamp(40 + readiness.total * 0.4, 20, 90),
+    satisfaction: 55, taxRate: polity === "republic" ? 0.08 : 0.11,
+    treasury: 0, reserves: emptyStore(),
+    currencyKind: "none", currencyName: "", coinSupply: 0,
+    priceLevel: 1, inflation: 0, wage: 6,
+    output: 0, outputTrend: 0, prevStoreValue: 0,
+    budget: { income: 0, infra: 0, military: 0, relief: 0, admin: 0 },
+    laws: [], court: { cases: 0, resolved: 0, backlog: 0 },
+    strata: { noble: 4, official: 2, commoner: 94 },
+    pop: readiness.popCount,
+    landCells: tribes.reduce((a, t) => a + (t.landCells ?? 0), 0),
+    vassalOf: null, federationId: null, crisisYears: 0, declineYears: 0,
+    history: [], rulers: [],
+    foundingNote: "",
+  };
+  // founding endowment is transferred from member stores, not conjured
+  for (const t of tribes) {
+    for (const k of STORE_KINDS) {
+      const give = t.store[k] * 0.1;
+      t.store[k] -= give;
+      nation.reserves[k] += give;
+    }
+    t.stateId = nation.id;
+    t.stateStreak = 0;
+    t.indepPressure = 0;
+  }
+  nation.foundingNote =
+    `${tribes.map((t) => t.name).join("、")}在人口${Math.round(readiness.popCount)}、领地${nation.landCells}格、` +
+    `经济与治理持续达标后，${tribes.length > 1 ? "结盟建国" : "自立为国"}，定都${dominant.cityName}，实行${POLITY_LABELS[polity]}。`;
+  nationHistory(nation, `${s.year}年建国：${nation.foundingNote}`);
+  s.states.push(nation);
+  const ruler = leaderOf(s, dominant) ??
+    stateMembers(s, nation).filter((p) => p.age >= 18)
+      .sort((a, b) => (b.fame ?? 0) - (a.fame ?? 0))[0];
+  if (ruler) setRuler(s, r, nation, ruler, tribes.length > 1 ? "联盟推举" : "建国登基");
+  enactInitialLaws(s, nation, dominant);
+  addEvent(s, "国家", `${name}建国`,
+    `${nation.foundingNote}旗帜为${nation.flag.pattern}，图腾${dominant.culture?.totem ?? ""}绣于其上。` +
+    `${ruler ? `${ruler.name}成为首任统治者，理念「${nation.ideology}」。` : ""}` +
+    `建国评分——人口${readiness.pop.toFixed(0)}、经济${readiness.econ.toFixed(0)}、领土${readiness.land.toFixed(0)}、治理${readiness.gov.toFixed(0)}、科技${readiness.tech.toFixed(0)}。`,
+    dominant.civId);
+  addChronicle(s, "国家", `${name}建国，定都${dominant.cityName}（${POLITY_LABELS[polity]}）`);
+  updateUrban(s, dominant);
+  return nation;
+}
+
+function tickFormation(s: WorldState, r: Rng) {
+  const free = aliveTribes(s).filter((t) => t.stateId == null);
+  const formed = new Set<number>();
+  const candidates = free.map((dominant) => {
+    const partners = free.filter((t) => t.id !== dominant.id &&
+      distW(dominant.x, dominant.y, t.x, t.y) <= 23)
+      .map((t) => ({ t, rel: relationBetween(s, dominant.id, t.id) }))
+      .filter(({ rel }) => rel.allied || rel.score >= 32)
+      .sort((a, b) => b.rel.score - a.rel.score)
+      .slice(0, 3).map(({ t }) => t);
+    const group = [dominant, ...partners];
+    const readiness = readinessOf(s, group);
+    const solo = readinessOf(s, [dominant]);
+    // prefer the grouping that actually qualifies with the least coercion
+    const useGroup = readiness.qualifies && (!solo.qualifies || partners.length > 0);
+    return {
+      dominant,
+      tribes: useGroup ? group : [dominant],
+      readiness: useGroup ? readiness : solo,
+    };
+  }).sort((a, b) => b.readiness.total - a.readiness.total);
+  for (const cand of candidates) {
+    if (formed.has(cand.dominant.id) || cand.dominant.stateId != null) continue;
+    if (cand.readiness.qualifies) {
+      cand.dominant.stateStreak = (cand.dominant.stateStreak ?? 0) + 1;
+      if (cand.dominant.stateStreak >= 3 &&
+          cand.tribes.every((t) => t.stateId == null && !formed.has(t.id))) {
+        const nation = foundState(s, r, cand.tribes, cand.readiness);
+        for (const id of nation.tribeIds) formed.add(id);
+      }
+    } else {
+      cand.dominant.stateStreak = Math.max(0, (cand.dominant.stateStreak ?? 0) - 1);
+    }
+  }
+}
+
+// ---- laws & courts: derived from culture and governance need ----
+const LAW_DOMAINS: { domain: string; names: string[] }[] = [
+  { domain: "财产", names: ["田产登记令", "仓廪保护法", "盗窃赔偿律"] },
+  { domain: "婚姻", names: ["婚嫁礼制", "联姻登记令"] },
+  { domain: "继承", names: ["家产继承法", "长子继承令", "均分继承律"] },
+  { domain: "商业", names: ["市集公平秤令", "商队通行法", "借贷利息律"] },
+  { domain: "秩序", names: ["公共秩序令", "夜巡法", "斗殴惩处律"] },
+];
+function enactLaw(s: WorldState, n: Nation, domain: string, origin: string, strictness: number) {
+  const pool = LAW_DOMAINS.find((d) => d.domain === domain);
+  if (!pool || n.laws.some((l) => l.domain === domain)) return;
+  const name = pool.names[n.laws.length % pool.names.length] as string;
+  n.laws.push({
+    id: s.nextId++, domain, name, strictness: Math.round(clamp(strictness, 8, 92)),
+    enactedYear: s.year, revisedYear: s.year, origin,
+  });
+  addEvent(s, "法律", `${n.name}颁布《${name}》`,
+    `${origin}。${n.name}就此确立${domain}制度，执行力度${Math.round(strictness)}。` +
+    `${hasAdv(tribeById(s, n.capitalTribeId) as Tribe, "lawcode") ? "律文刻上石碑，立于市集。" : "律令由官员在集市上宣读，靠记忆与威望执行。"}`,
+    n.civId);
+  nationHistory(n, `${s.year}年颁布《${name}》`);
+}
+function enactInitialLaws(s: WorldState, n: Nation, dominant: Tribe) {
+  const values = dominant.culture?.values ?? [];
+  const strict = 38 + (values.includes("尊长") || values.includes("守望") ? 16 : 0) +
+    (n.polity === "monarchy" ? 10 : 0);
+  enactLaw(s, n, "财产",
+    `${dominant.culture?.custom ?? "分配习惯"}逐渐固化为成文规则，私有财产与公共仓廪的边界被划清`, strict);
+  enactLaw(s, n, "秩序",
+    `${dominant.culture?.taboo ?? "古老禁忌"}与治安需求结合，公共秩序有了明文依据`, strict + 4);
+  if (n.polity === "monarchy") {
+    enactLaw(s, n, "继承", "王位与家产的传承需要规则，继承顺序被确立", strict + 8);
+  }
+}
+function tickLawsAndCourt(s: WorldState, r: Rng, n: Nation) {
+  const tribes = n.tribeIds.map((id) => tribeById(s, id))
+    .filter((t): t is Tribe => !!t && t.alive);
+  const members = stateMembers(s, n);
+  const marketAvg = tribes.reduce((a, t) => a + (t.market ?? 0), 0) / Math.max(tribes.length, 1);
+  const inequality = tribes.reduce((a, t) => a + t.inequality, 0) / Math.max(tribes.length, 1);
+  // new laws answer real pressures
+  if (marketAvg > 44 && r.chance(0.5)) {
+    enactLaw(s, n, "商业", "市集与商队规模扩大，假秤与赖账纠纷频发", 42 + marketAvg * 0.3);
+  }
+  if (inequality > 0.44 && r.chance(0.45)) {
+    enactLaw(s, n, "继承", "财富分化加剧，家产争夺成为家族矛盾的源头", 48);
+  }
+  if (n.pop > 520 && r.chance(0.4)) {
+    enactLaw(s, n, "婚姻", "人口繁盛、跨部落联姻增多，婚嫁需要统一礼制", 40);
+  }
+  // revision: strictness drifts toward what society tolerates
+  for (const law of n.laws) {
+    const tolerated = 34 + (100 - n.satisfaction) * 0.28 +
+      (law.domain === "秩序" ? (100 - n.stability) * 0.22 : 0);
+    if (Math.abs(law.strictness - tolerated) > 26 && r.chance(0.3)) {
+      const before = law.strictness;
+      law.strictness = Math.round(law.strictness + (tolerated - law.strictness) * 0.45);
+      law.revisedYear = s.year;
+      addEvent(s, "法律", `${n.name}修订《${law.name}》`,
+        `民意与治安的现实迫使《${law.name}》执行力度从${before}调整为${law.strictness}。法律随社会一起生长。`,
+        n.civId);
+    }
+  }
+  // disputes are real: hate bonds, inequality, hunger; the court settles them
+  const hatePairs = members.reduce((a, p) =>
+    a + (p.bonds ?? []).filter((b) => b.kind === "hate" && b.v < -34).length, 0);
+  const hungry = tribes.some((t) =>
+    t.store.food < tribePopOf(tribeMembers(s, t.id)) * 0.75);
+  const newCases = Math.round(clamp(
+    hatePairs * 0.14 + inequality * 16 + (hungry ? 7 : 0) +
+    n.pop / 130 - (n.laws.length * 1.6), 0, 42));
+  const judicial = officialCompetence(n, "司法官");
+  const capacity = Math.round(4 + judicial * 0.34 +
+    (hasAdv(tribeById(s, n.capitalTribeId) as Tribe, "lawcode") ? 8 : 0) +
+    n.laws.length * 2.2);
+  const total = n.court.backlog + newCases;
+  const resolved = Math.min(total, capacity);
+  n.court.cases += newCases;
+  n.court.resolved += resolved;
+  n.court.backlog = total - resolved;
+  // compensation actually moves between disputants
+  if (resolved > 0) {
+    const disputants = members.filter((p) =>
+      (p.bonds ?? []).some((b) => b.kind === "hate" && b.v < -30) && (p.goods ?? 0) > 2);
+    let settled = 0;
+    for (const p of disputants.slice(0, Math.min(resolved, 10))) {
+      const foe = s.residents.find((q) =>
+        q.id === (p.bonds ?? []).find((b) => b.kind === "hate")?.id);
+      if (!foe) continue;
+      const pay = Math.min(p.goods ?? 0, 1.5 + judicial / 40);
+      p.goods = r1((p.goods ?? 0) - pay);
+      foe.goods = r1((foe.goods ?? 0) + pay);
+      const bond = (p.bonds ?? []).find((b) => b.id === foe.id);
+      if (bond) bond.v = clamp(bond.v + 9, -100, 100);
+      settled++;
+    }
+    if (settled > 0 && r.chance(0.35)) {
+      addEvent(s, "法律", `${n.name}法庭调解纠纷`,
+        `司法官${n.officials.find((o) => o.role === "司法官")?.name ?? ""}今年审理${resolved}起案件，赔偿与道歉让${settled}对宿敌暂时放下仇恨。积压案件${n.court.backlog}起。`,
+        n.civId);
+    }
+  }
+  if (n.court.backlog > 26) {
+    n.satisfaction = clamp(n.satisfaction - 3.5, 0, 100);
+    for (const t of tribes) t.unrest = clamp((t.unrest ?? 25) + 2.4, 0, 100);
+  }
+}
+
+// ---- currency, tax, budget, wages: conserved transfers ----
+function tickEconomy(s: WorldState, r: Rng, n: Nation) {
+  const tribes = n.tribeIds.map((id) => tribeById(s, id))
+    .filter((t): t is Tribe => !!t && t.alive);
+  const members = stateMembers(s, n);
+  const capital = tribeById(s, n.capitalTribeId) as Tribe;
+  const marketAvg = tribes.reduce((a, t) => a + (t.market ?? 0), 0) / Math.max(tribes.length, 1);
+  const tradeTrips = (s.routes ?? []).filter((rt) =>
+    n.tribeIds.includes(rt.a) || n.tribeIds.includes(rt.b))
+    .reduce((a, rt) => a + rt.trips, 0);
+  // currency emerges from trade scale, then from metalworking
+  if (n.currencyKind === "none" && marketAvg >= 40 && tradeTrips >= 5) {
+    n.currencyKind = "commodity";
+    n.currencyName = coastalTribe(s, capital) ? "贝币"
+      : capital.specialty?.includes("谷物") ? "谷帛"
+      : capital.specialty?.includes("兽皮") ? "皮币" : "盐币";
+    n.coinSupply = Math.round(n.pop * 2.2);
+    n.treasury += n.pop * 0.55; // seigniorage of the first issue
+    addEvent(s, "经济", `${n.name}出现商品货币「${n.currencyName}」`,
+      `贸易规模大到以物易物难以结算，${n.currencyName}成为${n.name}通行的交换媒介。价格、工资与税收从此有了共同的尺度。`,
+      n.civId);
+    addChronicle(s, "经济", `${n.name}出现商品货币${n.currencyName}`);
+    nationHistory(n, `${s.year}年商品货币${n.currencyName}通行`);
+  }
+  if (n.currencyKind === "commodity" && hasAdv(capital, "bronze") &&
+      (n.reserves.ore + tribes.reduce((a, t) => a + t.store.ore, 0)) >= 46) {
+    // minting consumes real ore from reserves and member stores
+    let oreNeeded = 42;
+    const fromReserves = Math.min(n.reserves.ore, oreNeeded);
+    n.reserves.ore -= fromReserves;
+    oreNeeded -= fromReserves;
+    for (const t of tribes) {
+      if (oreNeeded <= 0) break;
+      const take = Math.min(t.store.ore, oreNeeded);
+      t.store.ore -= take;
+      oreNeeded -= take;
+    }
+    const minted = Math.round((42 - oreNeeded) * 16);
+    n.currencyKind = "metal";
+    const root = n.name.replace(/(王国|城邦|共和国|议会国|联盟)$/, "");
+    n.currencyName = `${root}币`;
+    n.coinSupply += minted;
+    n.treasury += minted * 0.32;
+    addEvent(s, "经济", `${n.name}铸造金属货币「${n.currencyName}」`,
+      `冶铜工坊把矿石熔铸成统一形制的${n.currencyName}（首铸约${minted}枚）。${hasAdv(capital, "coinage") ? "铸币术保证了成色与重量。" : "成色尚不统一，商人仍要称量验看。"}这是${n.name}独立的货币。`,
+      n.civId);
+    addChronicle(s, "经济", `${n.name}铸造金属货币${n.currencyName}`);
+    nationHistory(n, `${s.year}年铸造金属货币${n.currencyName}`);
+  }
+  // tax rate follows ideology, satisfaction and fiscal need
+  const ruler = s.residents.find((p) => p.id === n.rulerId);
+  const targetTax = clamp(
+    (n.polity === "republic" ? 0.075 : n.polity === "alliance" ? 0.07 : 0.115) +
+    ((ruler?.pers?.greedy ?? 50) - 50) / 620 +
+    (n.ideology === "开疆拓土" ? 0.028 : n.ideology === "崇文重教" ? 0.012 : 0) -
+    Math.max(0, n.satisfaction - 62) / 900 +
+    (n.treasury < 0 ? 0.03 : 0), 0.04, 0.21);
+  n.taxRate = r1((n.taxRate + (targetTax - n.taxRate) * 0.5) * 1000) / 1000;
+  const fiscal = officialCompetence(n, "财政官");
+  const efficiency = clamp(0.52 + fiscal / 160 +
+    (capital.urban?.buildings.admin ?? 0) * 0.09 +
+    (hasAdv(capital, "writing") ? 0.1 : 0) +
+    (n.currencyKind === "metal" ? 0.12 : n.currencyKind === "commodity" ? 0.06 : 0) -
+    Math.max(0, n.pop - 900) / 9000, 0.3, 1.12);
+  let incomeValue = 0;
+  for (const t of tribes) {
+    const pop = tribePopOf(tribeMembers(s, t.id));
+    for (const k of STORE_KINDS) {
+      const subsistence = TARGET_PER_POP[k] * pop * (k === "food" ? 0.42 : 0.55);
+      const surplus = Math.max(0, t.store[k] - subsistence);
+      const levy = surplus * n.taxRate * efficiency;
+      if (levy <= 0.05) continue;
+      t.store[k] -= levy;
+      if (n.currencyKind !== "none") {
+        const cashShare = n.currencyKind === "metal" ? 0.62 : 0.4;
+        n.treasury += levy * BASE_PRICE[k] * cashShare;
+        n.reserves[k] += levy * (1 - cashShare);
+      } else {
+        n.reserves[k] += levy;
+      }
+      incomeValue += levy * BASE_PRICE[k];
+    }
+  }
+  // wealthy households pay a goods levy; merchants most of all
+  for (const p of members) {
+    if ((p.rank ?? 50) < 74 || (p.goods ?? 0) < 3) continue;
+    const levy = (p.goods ?? 0) * n.taxRate * (p.job === "merchant" ? 1.5 : 0.8) * efficiency;
+    p.goods = r1((p.goods ?? 0) - levy);
+    n.treasury += levy * (n.currencyKind !== "none" ? 1 : 0.35);
+    if (n.currencyKind === "none") n.reserves.hide += levy * 0.4;
+    incomeValue += levy;
+  }
+  // vassal tribute flows upward
+  if (n.vassalOf != null) {
+    const overlord = nationById(s, n.vassalOf);
+    if (overlord) {
+      const tribute = Math.min(Math.max(n.treasury, 0) * 0.14, incomeValue * 0.16);
+      n.treasury -= tribute;
+      overlord.treasury += tribute;
+      const grain = Math.min(n.reserves.food * 0.12, n.pop * 0.08);
+      n.reserves.food -= grain;
+      overlord.reserves.food += grain;
+    }
+  }
+  // output & boom/bust from real store movement and labour
+  const storeValue = tribes.reduce((a, t) =>
+    a + STORE_KINDS.reduce((x, k) => x + t.store[k] * BASE_PRICE[k], 0), 0);
+  const labour = tribes.reduce((a, t) =>
+    Object.values(t.labor).reduce((x, v) => x + (v ?? 0), 0), 0);
+  n.output = Math.round(labour * (0.7 + marketAvg / 160) + tradeTrips * 1.4);
+  const prevValue = n.prevStoreValue || storeValue;
+  n.outputTrend = clamp((storeValue - prevValue) / Math.max(prevValue, 1) * 100, -42, 42);
+  n.prevStoreValue = storeValue;
+  // price level & inflation: money supply against real output
+  if (n.currencyKind !== "none") {
+    const fairLevel = clamp(n.coinSupply / Math.max(n.pop * 2.4, 1) *
+      (1 + Math.max(0, -n.outputTrend) / 130), 0.35, 4.2);
+    const before = n.priceLevel;
+    n.priceLevel = r1((n.priceLevel + (fairLevel - n.priceLevel) * 0.55) * 100) / 100;
+    n.inflation = r1(((n.priceLevel - before) / Math.max(before, 0.01)) * 1000) / 10;
+    // a strained treasury mints more metal — and prices answer for it
+    if (n.currencyKind === "metal" && n.treasury < -40 && n.reserves.ore > 6) {
+      const ore = Math.min(n.reserves.ore, 14);
+      n.reserves.ore -= ore;
+      const minted = Math.round(ore * 16);
+      n.coinSupply += minted;
+      n.treasury += minted * 0.8;
+      addEvent(s, "经济", `${n.name}增铸${n.currencyName}弥补财政`,
+        `国库吃紧，铸币坊熔掉储备矿石增铸约${minted}枚${n.currencyName}。市集上的物价开始悄悄上涨。`,
+        n.civId);
+    }
+  } else {
+    n.inflation = 0;
+    n.priceLevel = 1;
+  }
+  n.wage = r1((4.2 + marketAvg / 16) * n.priceLevel * 10) / 10;
+  // budget: wages, military upkeep, infrastructure, relief
+  const wageBill = (n.officials.length + 1) * n.wage * 2.1;
+  const militaryBill = tribes.reduce((a, t) =>
+    a + tribeMembers(s, t.id).filter((p) => p.job === "hunter").length, 0) * n.wage * 0.32;
+  const infraBill = tribes.some((t) => t.urban?.project) ? 26 + n.pop * 0.02 : 6;
+  const reliefNeed = tribes.reduce((a, t) => {
+    const pop = tribePopOf(tribeMembers(s, t.id));
+    return a + Math.max(0, pop * 0.85 - t.store.food);
+  }, 0);
+  n.budget = {
+    income: Math.round(incomeValue),
+    infra: Math.round(infraBill), military: Math.round(militaryBill),
+    relief: Math.round(Math.min(reliefNeed, n.reserves.food)),
+    admin: Math.round(wageBill),
+  };
+  n.treasury -= wageBill + militaryBill + infraBill;
+  // wages land in real pockets
+  for (const o of n.officials) {
+    const p = s.residents.find((q) => q.id === o.residentId);
+    if (p) p.goods = r1((p.goods ?? 0) + n.wage * 1.6);
+  }
+  if (ruler) ruler.goods = r1((ruler.goods ?? 0) + n.wage * 3.2);
+  for (const t of tribes) {
+    const hunters = tribeMembers(s, t.id).filter((p) => p.job === "hunter");
+    for (const h of hunters.slice(0, 14)) {
+      h.goods = r1((h.goods ?? 0) + n.wage * 0.22);
+    }
+    if (militaryBill > 4) t.tools = clamp(t.tools + 1.1, 0, 100);
+  }
+  // relief grain moves from reserves to hungry member stores
+  for (const t of tribes) {
+    const pop = tribePopOf(tribeMembers(s, t.id));
+    const need = Math.max(0, pop * 0.9 - t.store.food);
+    if (need > 12 && n.reserves.food > 8) {
+      const give = Math.min(need, n.reserves.food * 0.55);
+      n.reserves.food -= give;
+      deposit(t, pop, "food", give);
+      t.morale = clamp(t.morale + 4, 0, 100);
+      if (r.chance(0.45)) {
+        addEvent(s, "经济", `${n.name}开仓赈济${t.name}`,
+          `国家储备粮${Math.round(give)}份运抵${t.cityName}，饥饿的家庭分到了口粮。国家的意义在这一刻变得具体。`,
+          n.civId);
+      }
+    }
+  }
+  // strata from real wealth ranks and offices
+  const adults = members.filter((p) => p.age >= 16);
+  const noble = adults.filter((p) => (p.rank ?? 50) >= 88).length;
+  const officialsShare = adults.length
+    ? (n.officials.length + 1) / adults.length * 100 : 2;
+  n.strata = {
+    noble: r1(clamp(adults.length ? noble / adults.length * 100 : 4, 0.5, 26)),
+    official: r1(clamp(officialsShare, 0.4, 18)),
+    commoner: 0,
+  };
+  n.strata.commoner = r1(Math.max(40, 100 - n.strata.noble - n.strata.official));
+}
+
+// ---- satisfaction, reform, expansion, secession, collapse ----
+function tickNationPolitics(s: WorldState, r: Rng, n: Nation) {
+  const tribes = n.tribeIds.map((id) => tribeById(s, id))
+    .filter((t): t is Tribe => !!t && t.alive);
+  const members = stateMembers(s, n);
+  const ruler = s.residents.find((p) => p.id === n.rulerId);
+  const avgMorale = members.length
+    ? members.reduce((a, p) => a + p.morale * p.n, 0) / Math.max(n.pop, 1) : 50;
+  const avgHunger = members.length
+    ? members.reduce((a, p) => a + p.hunger * p.n, 0) / Math.max(n.pop, 1) : 40;
+  const services = tribes.reduce((a, t) =>
+    a + (t.urban?.buildings.hospital ?? 0) * 5 + (t.urban?.buildings.school ?? 0) * 5 +
+    (t.urban?.buildings.granary ?? 0) * 3 + (t.urban?.sanitation ?? 40) * 0.08, 0) /
+    Math.max(tribes.length, 1);
+  const order = clamp(72 - n.court.backlog * 1.1 +
+    officialCompetence(n, "司法官") * 0.22 +
+    tribes.reduce((a, t) => a + (t.urban?.buildings.wall ?? 0) * 4, 0), 5, 97);
+  const incomePerHead = n.budget.income / Math.max(n.pop, 1);
+  const satisfactionTarget = clamp(
+    avgMorale * 0.44 + (100 - avgHunger) * 0.2 + services * 0.9 + order * 0.16 -
+    n.taxRate * 118 - Math.max(0, n.inflation) * 0.85 +
+    clamp(n.outputTrend, -18, 18) * 0.32 +
+    ((ruler?.pers?.loyal ?? 50) - 50) * 0.07 -
+    Math.max(0, (ruler?.pers?.greedy ?? 50) - 66) * 0.22 +
+    (n.treasury < -60 ? -7 : 0), 2, 97);
+  n.satisfaction = clamp(n.satisfaction + (satisfactionTarget - n.satisfaction) * 0.42, 0, 100);
+  const legitimacyTarget = clamp(
+    n.satisfaction * 0.52 + (ruler?.fame ?? 30) * 0.24 +
+    tribes.reduce((a, t) => a + (t.culture?.cohesion ?? 50), 0) / Math.max(tribes.length, 1) * 0.24 -
+    n.crisisYears * 3.2, 2, 97);
+  n.legitimacy = clamp(n.legitimacy + (legitimacyTarget - n.legitimacy) * 0.36, 0, 100);
+  n.stability = clamp(n.legitimacy * 0.5 + n.satisfaction * 0.34 + order * 0.16 -
+    tribes.reduce((a, t) => a + (t.warExhaustion ?? 0), 0) / Math.max(tribes.length, 1) * 0.12,
+    0, 100);
+  if (n.stability > 52) n.crisisYears = Math.max(0, n.crisisYears - 1);
+  // feedback into member tribes: taxes and services are felt at home
+  for (const t of tribes) {
+    t.unrest = clamp((t.unrest ?? 25) + (46 - n.satisfaction) * 0.045, 2, 97);
+    if (n.satisfaction > 62) t.morale = clamp(t.morale + 0.7, 0, 100);
+  }
+  // ---- reform: polity follows stability, economy, demands, tradition ----
+  const marketAvg = tribes.reduce((a, t) => a + (t.market ?? 0), 0) / Math.max(tribes.length, 1);
+  const merchantWealth = members.filter((p) => p.job === "merchant")
+    .reduce((a, p) => a + wealthOf(p), 0);
+  const reform = (to: PolityKind, why: string) => {
+    const from = n.polity;
+    n.polity = to;
+    n.legitimacy = clamp(n.legitimacy + 7, 0, 100);
+    n.crisisYears = 0;
+    addEvent(s, "国家", `${n.name}政治改革：${POLITY_LABELS[from]}→${POLITY_LABELS[to]}`,
+      `${why}。${n.name}的政体变为${POLITY_LABELS[to]}，税收、继承与官员任命的规则随之调整。`,
+      n.civId);
+    addChronicle(s, "国家", `${n.name}改革为${POLITY_LABELS[to]}`);
+    nationHistory(n, `${s.year}年改革：${POLITY_LABELS[from]}→${POLITY_LABELS[to]}`);
+  };
+  if (r.chance(0.34)) {
+    if (n.polity === "alliance" && n.pop > 640 && n.legitimacy > 56) {
+      reform(dominantGov(s, n) === "hereditary" ? "monarchy" : "republic",
+        "联盟的松散议事已跟不上领土与人口，成员部落同意建立统一政权");
+    } else if (n.polity === "citystate" && n.tribeIds.length >= 2 && n.pop > 560) {
+      reform("monarchy", "城邦的疆域超出城墙，统治者加冕为王以统辖诸邑");
+    } else if ((n.polity === "monarchy" || n.polity === "citystate") &&
+        n.satisfaction < 38 && merchantWealth > 260 && marketAvg > 46) {
+      reform("aristocracy", "商人与贵族的财富足以制衡王权，不满迫使统治者与议会分享权力");
+    } else if (n.polity === "aristocracy" && n.satisfaction < 36 &&
+        hasAdv(tribeById(s, n.capitalTribeId) as Tribe, "philosophy")) {
+      reform("republic", "学者的思想与平民的诉求汇合，贵族议会被公民大会取代");
+    } else if (n.polity === "republic" &&
+        tribes.some((t) => (t.warExhaustion ?? 0) > 46) && ruler &&
+        (ruler.pers?.ambitious ?? 50) > 68 && n.legitimacy > 58) {
+      reform("monarchy", "连年战争让共和国渴望强人，执政官被拥立为君主");
+    }
+  }
+  // ---- expansion by invitation: neighbours join a thriving state ----
+  if (n.stability > 54 && n.satisfaction > 50) {
+    for (const t of aliveTribes(s).filter((x) => x.stateId == null)) {
+      const capital = tribeById(s, n.capitalTribeId) as Tribe;
+      if (distW(capital.x, capital.y, t.x, t.y) > 24) continue;
+      const rel = relationBetween(s, capital.id, t.id);
+      const benefit = (rel.allied ? 26 : 0) + rel.score * 0.5 +
+        (n.satisfaction - 50) * 0.4 - cultureDistance(capital, t) * 30 -
+        ((leaderOf(s, t)?.pers?.ambitious ?? 50) - 50) * 0.24;
+      if (benefit > 34 && r.chance(0.16)) {
+        t.stateId = n.id;
+        n.tribeIds.push(t.id);
+        t.indepPressure = 0;
+        addEvent(s, "国家", `${t.name}加入${n.name}`,
+          `在联盟与联姻的纽带下，${t.name}自愿加入${n.name}，接受其律法与税收，也分享其粮仓、市场与庇护。${n.name}的领土随之扩张。`,
+          n.civId);
+        addChronicle(s, "国家", `${t.name}加入${n.name}`);
+        nationHistory(n, `${s.year}年${t.name}加入`);
+        break;
+      }
+    }
+  }
+  // ---- independence pressure & secession ----
+  for (const t of [...tribes]) {
+    if (t.id === n.capitalTribeId) { t.indepPressure = 0; continue; }
+    const capital = tribeById(s, n.capitalTribeId) as Tribe;
+    const pressure = clamp(
+      (n.taxRate - 0.09) * 260 + cultureDistance(capital, t) * 34 +
+      distW(capital.x, capital.y, t.x, t.y) * 0.85 +
+      (52 - n.satisfaction) * 0.5 + (t.unrest ?? 25) * 0.24 -
+      (relationBetween(s, capital.id, t.id).kinship ?? 0) * 0.2 -
+      (n.legitimacy - 50) * 0.22, 0, 100);
+    t.indepPressure = clamp((t.indepPressure ?? 0) +
+      (pressure - (t.indepPressure ?? 0)) * 0.3, 0, 100);
+    if (t.indepPressure > 74 && r.chance(0.3)) {
+      detachTribeFromState(s, t, "独立");
+      t.unrest = clamp((t.unrest ?? 30) - 12, 0, 100);
+      const rel = relationBetween(s, capital.id, t.id);
+      rel.score = clamp(rel.score - 22, -100, 100);
+      rel.grievance = clamp(rel.grievance + 16, 0, 100);
+      addEvent(s, "国家", `${t.name}脱离${n.name}独立`,
+        `税负、文化隔阂与都城的遥远耗尽了忠诚，${t.name}宣布脱离${n.name}。${n.name}的旗帜在${t.cityName}降下，独立的篝火重新点燃。`,
+        t.civId);
+      addChronicle(s, "国家", `${t.name}脱离${n.name}独立`);
+      nationHistory(n, `${s.year}年${t.name}独立`);
+      n.legitimacy = clamp(n.legitimacy - 6, 0, 100);
+    }
+  }
+  // ---- decline & collapse ----
+  const readiness = readinessOf(s, tribes);
+  if (n.pop < 210 || (n.stability < 24 && n.satisfaction < 30)) {
+    n.declineYears++;
+  } else {
+    n.declineYears = Math.max(0, n.declineYears - 1);
+  }
+  if (n.declineYears >= 4 || n.tribeIds.length === 0 || n.pop < 110) {
+    dissolveState(s, r, n, n.pop < 110
+      ? "人口凋零到无法维持国家机器"
+      : "合法性与满意度长期崩塌，官员散去、税收断绝");
+    return;
+  }
+  // split: a large, fractured state breaks along its member tribes
+  if (n.tribeIds.length >= 3 && n.stability < 30 && n.crisisYears >= 3 && r.chance(0.3)) {
+    const leaving = tribes.filter((t) => t.id !== n.capitalTribeId)
+      .sort((a, b) => (b.indepPressure ?? 0) - (a.indepPressure ?? 0))
+      .slice(0, Math.ceil(tribes.length / 2));
+    for (const t of leaving) detachTribeFromState(s, t, "分裂");
+    n.crisisYears = 0;
+    addEvent(s, "国家", `${n.name}分裂`,
+      `内乱撕裂了${n.name}：${leaving.map((t) => t.name).join("、")}相继自立，旧都${n.capitalName}只剩残存的疆域。统一的时代结束了。`,
+      n.civId);
+    addChronicle(s, "国家", `${n.name}分裂`);
+    nationHistory(n, `${s.year}年国家分裂`);
+  }
+  void readiness;
+}
+function dominantGov(s: WorldState, n: Nation): GovKind {
+  const capital = tribeById(s, n.capitalTribeId);
+  return capital?.gov ?? "election";
+}
+function dissolveState(s: WorldState, r: Rng, n: Nation, why: string) {
+  const tribes = n.tribeIds.map((id) => tribeById(s, id))
+    .filter((t): t is Tribe => !!t && t.alive);
+  // reserves return to member stores; the treasury is divided as goods
+  for (const t of tribes) {
+    const pop = tribePopOf(tribeMembers(s, t.id));
+    for (const k of STORE_KINDS) {
+      deposit(t, pop, k, n.reserves[k] / Math.max(tribes.length, 1));
+    }
+    t.stateId = null;
+    t.indepPressure = 0;
+    t.stateStreak = 0;
+  }
+  const members = stateMembers(s, n);
+  if (n.treasury > 0 && members.length) {
+    for (const p of members.slice(0, 40)) {
+      p.goods = r1((p.goods ?? 0) + n.treasury / Math.min(members.length, 40) * 0.4);
+    }
+  }
+  n.alive = false;
+  n.diedYear = s.year;
+  const prev = n.rulers[n.rulers.length - 1];
+  if (prev && prev.toYear == null) prev.toYear = s.year;
+  for (const other of (s.states ?? []).filter((x) => x.alive && x.vassalOf === n.id)) {
+    other.vassalOf = null;
+  }
+  addEvent(s, "国家", `${n.name}灭亡`,
+    `${why}。${n.name}（${n.foundedYear}年建国）就此终结，成员部落重归自治，储备粮分回各仓，${n.currencyName || "旧币"}在市集上渐渐无人接受。它的律法、城市与王朝世系留在了档案里。`,
+    n.civId);
+  addChronicle(s, "国家", `${n.name}灭亡（${n.foundedYear}–${s.year}年）`);
+  nationHistory(n, `${s.year}年灭亡：${why}`);
+  void r;
+}
+
+/** War outcomes feed the state layer: annexation, vassalage, grievance. */
+function onConflictSettled(s: WorldState, r: Rng, winner: Tribe, loser: Tribe) {
+  const winnerState = stateOfTribe(s, winner);
+  const loserState = stateOfTribe(s, loser);
+  if (winnerState && loserState && winnerState.id !== loserState.id) {
+    const rel = stateRelBetween(s, winnerState.id, loserState.id);
+    rel.grievance = clamp(rel.grievance + 22, 0, 100);
+    rel.score = clamp(rel.score - 18, -100, 100);
+    rel.alliance = false;
+    rel.mem.push(`${s.year}年战争后停战`);
+    if (rel.mem.length > 6) rel.mem.splice(0, rel.mem.length - 6);
+    // a crushed state may become a vassal of its conqueror
+    if (loserState.pop < winnerState.pop * 0.45 && loserState.stability < 42 &&
+        r.chance(0.5)) {
+      loserState.vassalOf = winnerState.id;
+      addEvent(s, "外交", `${loserState.name}成为${winnerState.name}的附属国`,
+        `战败与内忧之下，${loserState.name}向${winnerState.name}称臣纳贡，以换取庇护与和平。独立的种子却埋在贡赋的账本里。`,
+        loserState.civId);
+      addChronicle(s, "外交", `${loserState.name}成为${winnerState.name}附属国`);
+    }
+    return;
+  }
+  if (winnerState && !loserState) {
+    const loserPop = tribePopOf(tribeMembers(s, loser.id));
+    if (loserPop < 240 && r.chance(0.55)) {
+      loser.stateId = winnerState.id;
+      winnerState.tribeIds.push(loser.id);
+      loser.indepPressure = 42;
+      addEvent(s, "国家", `${loser.name}被${winnerState.name}征服并入`,
+        `战争的结局是吞并：${loser.name}接受${winnerState.name}的律法、税收与旗帜，成为其疆域的一部分。被征服者的忠诚需要时间来证明。`,
+        winnerState.civId);
+      addChronicle(s, "国家", `${winnerState.name}征服${loser.name}`);
+      nationHistory(winnerState, `${s.year}年征服${loser.name}`);
+    }
+  }
+}
+
+// ---- state diplomacy: treaties, envoys, federations, balance of power ----
+function tickStateDiplomacy(s: WorldState, r: Rng) {
+  const nations = (s.states ?? []).filter((n) => n.alive);
+  if (nations.length < 2) return;
+  const strongest = [...nations].sort((a, b) => b.pop - a.pop)[0] as Nation;
+  for (let i = 0; i < nations.length; i++) for (let j = i + 1; j < nations.length; j++) {
+    const a = nations[i] as Nation, b = nations[j] as Nation;
+    const rel = stateRelBetween(s, a.id, b.id);
+    const capA = tribeById(s, a.capitalTribeId) as Tribe;
+    const capB = tribeById(s, b.capitalTribeId) as Tribe;
+    const dist = distW(capA.x, capA.y, capB.x, capB.y);
+    const cultureGap = cultureDistance(capA, capB);
+    const rulerA = s.residents.find((p) => p.id === a.rulerId);
+    const rulerB = s.residents.find((p) => p.id === b.rulerId);
+    const aggression = Math.max(
+      (rulerA?.pers?.ambitious ?? 50) + (rulerA?.pers?.brave ?? 50),
+      (rulerB?.pers?.ambitious ?? 50) + (rulerB?.pers?.brave ?? 50)) / 2;
+    // relations drift with trade, culture and shared threats
+    const tradeBetween = (s.routes ?? []).filter((rt) =>
+      (a.tribeIds.includes(rt.a) && b.tribeIds.includes(rt.b)) ||
+      (a.tribeIds.includes(rt.b) && b.tribeIds.includes(rt.a)))
+      .reduce((x, rt) => x + rt.trips, 0);
+    const balanceBonus = strongest.id !== a.id && strongest.id !== b.id &&
+      strongest.pop > (a.pop + b.pop) * 0.85 ? 7 : 0;
+    const drift = tradeBetween * 0.24 + (rel.tradePact ? 1.6 : 0) +
+      balanceBonus - cultureGap * 3.4 - rel.grievance * 0.045 -
+      Math.max(0, aggression - 118) * 0.05 - (dist < 9 ? 1.2 : 0);
+    rel.score = clamp(rel.score + drift * 0.32 + r.range(-1.4, 1.4), -100, 100);
+    rel.trust = clamp(rel.trust + (rel.score > 24 ? 1.3 : rel.score < -24 ? -1.6 : -0.2), 0, 100);
+    rel.grievance = clamp(rel.grievance - 1.1, 0, 100);
+    const diplomatSkill = (officialCompetence(a, "外交官") +
+      officialCompetence(b, "外交官")) / 2;
+    const sign = (kind: "tradePact" | "borderPact" | "alliance", label: string, body: string) => {
+      rel[kind] = true;
+      rel.score = clamp(rel.score + 8, -100, 100);
+      rel.trust = clamp(rel.trust + 7, 0, 100);
+      rel.mem.push(`${s.year}年缔结${label}`);
+      if (rel.mem.length > 6) rel.mem.splice(0, rel.mem.length - 6);
+      addEvent(s, "外交", `${a.name}与${b.name}缔结${label}`, body, a.civId);
+      addChronicle(s, "外交", `${a.name}与${b.name}缔结${label}`);
+    };
+    if (!rel.tradePact && rel.score > 12 && tradeBetween >= 2 &&
+        r.chance(0.1 + diplomatSkill / 420)) {
+      sign("tradePact", "贸易协定",
+        `商队往来已成规模，两国约定降低关卡、统一度量衡。${a.currencyName || "货物"}与${b.currencyName || "货物"}开始在对方市集流通，文化与技艺随商队流动。`);
+    } else if (!rel.borderPact && dist < 20 && rel.score > -6 && r.chance(0.09)) {
+      sign("borderPact", "边境协议",
+        `界石重新立起，猎场与牧场的争议有了裁决的依据。边境部落的袭击将大幅减少。`);
+      for (const ta of a.tribeIds) for (const tb of b.tribeIds) {
+        relationBetween(s, ta, tb).borderPact = s.seasonCount + 160;
+      }
+    } else if (!rel.alliance && rel.score > 42 && rel.trust > 44 &&
+        r.chance(0.08 + balanceBonus / 60)) {
+      sign("alliance", "军事联盟",
+        `${balanceBonus > 0 ? `面对${strongest.name}的强势，` : ""}两国结成军事联盟：一方受袭，另一方的猎手与士兵将越境支援。势力平衡就此改写。`);
+    }
+    // envoy visits carry culture and soften grievances
+    if (s.year - rel.envoyYear >= 4 && rel.score > -34 && r.chance(0.16)) {
+      rel.envoyYear = s.year;
+      const envoy = s.residents.find((p) =>
+        p.id === a.officials.find((o) => o.role === "外交官")?.residentId);
+      rel.score = clamp(rel.score + 3 + diplomatSkill / 30, -100, 100);
+      rel.grievance = clamp(rel.grievance - 5, 0, 100);
+      noteCultureContact(s, capB, capA, 3.2);
+      noteCultureContact(s, capA, capB, 3.2);
+      if (envoy) {
+        envoy.fame = clamp((envoy.fame ?? 0) + 3, 0, 100);
+        addMem(envoy, `${s.year}年出使${b.name}，带回异乡的歌谣与见闻`);
+      }
+      addEvent(s, "外交", `${a.name}使节访问${b.name}`,
+        `${envoy ? `外交官${envoy.name}` : "使节团"}抵达${b.capitalName}，献上礼物并商谈边境与贸易。两国的歌谣、信仰与技艺在宴席间悄悄交融。`,
+        a.civId);
+    }
+    // broken treaties when relations collapse
+    if ((rel.alliance || rel.tradePact) && rel.score < -38 && r.chance(0.4)) {
+      rel.alliance = false;
+      rel.tradePact = false;
+      addEvent(s, "外交", `${a.name}与${b.name}条约破裂`,
+        `积怨压倒了盟约，两国撤回使节、关闭边境市集。商队绕道而行，猎手在界石两侧对峙。`,
+        a.civId);
+      addChronicle(s, "外交", `${a.name}与${b.name}条约破裂`);
+    }
+  }
+  // federations crystallise from allied states with deep trust
+  for (let i = 0; i < nations.length; i++) for (let j = i + 1; j < nations.length; j++) {
+    const a = nations[i] as Nation, b = nations[j] as Nation;
+    if (a.federationId != null || b.federationId != null) continue;
+    const rel = stateRelBetween(s, a.id, b.id);
+    if (rel.alliance && rel.trust > 66 && rel.score > 58 && r.chance(0.06)) {
+      const fed: Federation = {
+        id: s.nextId++,
+        name: `${a.name.replace(/(王国|城邦|共和国|议会国|联盟)$/, "")}·${b.name.replace(/(王国|城邦|共和国|议会国|联盟)$/, "")}联邦`,
+        memberIds: [a.id, b.id], foundedYear: s.year, alive: true,
+      };
+      s.federations.push(fed);
+      a.federationId = fed.id;
+      b.federationId = fed.id;
+      addEvent(s, "外交", `${fed.name}成立`,
+        `${a.name}与${b.name}在长期联盟与互信之上结成联邦：保留各自的君主与律法，共享防务与市场。国际格局多了一个举足轻重的 bloc。`.replace(" bloc", "集团"),
+        a.civId);
+      addChronicle(s, "外交", `${fed.name}成立`);
+    }
+  }
+  // unification of allied states under one crown
+  for (let i = 0; i < nations.length; i++) for (let j = i + 1; j < nations.length; j++) {
+    const a = nations[i] as Nation, b = nations[j] as Nation;
+    if (!a.alive || !b.alive) continue;
+    const rel = stateRelBetween(s, a.id, b.id);
+    const capA = tribeById(s, a.capitalTribeId) as Tribe;
+    const capB = tribeById(s, b.capitalTribeId) as Tribe;
+    const kinship = relationBetween(s, capA.id, capB.id).kinship ?? 0;
+    if (rel.alliance && rel.trust > 72 && kinship > 14 &&
+        cultureDistance(capA, capB) < 0.34 && r.chance(0.045)) {
+      const [big, small] = a.pop >= b.pop ? [a, b] : [b, a];
+      for (const tid of small.tribeIds) {
+        const t = tribeById(s, tid);
+        if (t) { t.stateId = big.id; big.tribeIds.push(tid); t.indepPressure = 18; }
+      }
+      big.treasury += small.treasury;
+      for (const k of STORE_KINDS) big.reserves[k] += small.reserves[k];
+      small.tribeIds = [];
+      small.alive = false;
+      small.diedYear = s.year;
+      addEvent(s, "国家", `${big.name}统一${small.name}`,
+        `联姻的血脉、共同的信仰与多年联盟终于结出果实：${small.name}的旗帜降下，其疆域、城市与人民并入${big.name}。一个更庞大的国家诞生了。`,
+        big.civId);
+      addChronicle(s, "国家", `${big.name}统一${small.name}`);
+      nationHistory(big, `${s.year}年统一${small.name}`);
+    }
+  }
+  // vassal independence movements
+  for (const n of nations) {
+    if (n.vassalOf == null) continue;
+    const overlord = nationById(s, n.vassalOf);
+    if (!overlord) { n.vassalOf = null; continue; }
+    const urge = (n.satisfaction - 44) * 0.5 + (overlord.stability < 36 ? 26 : 0) +
+      (n.pop > overlord.pop * 0.62 ? 18 : 0) +
+      ((s.residents.find((p) => p.id === n.rulerId)?.pers?.ambitious ?? 50) - 50) * 0.4;
+    if (urge > 34 && r.chance(0.2)) {
+      n.vassalOf = null;
+      const rel = stateRelBetween(s, n.id, overlord.id);
+      rel.score = clamp(rel.score - 26, -100, 100);
+      rel.grievance = clamp(rel.grievance + 18, 0, 100);
+      addEvent(s, "外交", `${n.name}脱离${overlord.name}独立`,
+        `贡赋的账本与民族的记忆让${n.name}不再忍耐：它宣布终止附属关系，恢复完全独立。${overlord.name}的使节被礼送出境，边境的气氛骤然紧张。`,
+        n.civId);
+      addChronicle(s, "外交", `${n.name}独立，脱离${overlord.name}`);
+    }
+  }
+}
+
+// ---- era judgement: six components, independent per civilization ----
+function judgeEras(s: WorldState, r: Rng, silent = false) {
+  for (const civ of s.civs) {
+    if (!civ.alive) continue;
+    const tribes = s.tribes.filter((t) => t.civId === civ.id && t.alive);
+    if (!tribes.length) continue;
+    const members = s.residents.filter((p) => p.civId === civ.id && p.tribeId != null);
+    const primMast = Math.max(0, ...tribes.map((t) =>
+      TECH_DEFS.reduce((a, d) => a + (t.techs[d.id]?.m ?? 0), 0) / TECH_DEFS.length));
+    const advScore = Math.max(0, ...tribes.map(advMasteryScore));
+    const tech = clamp(primMast * 0.52 + advScore * 0.62 +
+      Math.min(16, Math.log10(civ.tech + 1) * 6.4), 0, 100);
+    const farmsPer = tribes.reduce((a, t) => a + t.buildings.farms, 0) /
+      Math.max(civ.pop, 1) * 100;
+    const buildingTotal = tribes.reduce((a, t) =>
+      a + Object.values(t.urban?.buildings ?? {}).reduce((x, v) => x + v, 0), 0);
+    const prod = clamp(
+      Math.max(...tribes.map((t) => t.tools)) * 0.42 + farmsPer * 2.6 +
+      buildingTotal * 2.1 +
+      tribes.reduce((a, t) => a + t.herd, 0) / Math.max(civ.pop, 1) * 26 +
+      (tribes.some((t) => hasAdv(t, "irrigation")) ? 7 : 0) +
+      (tribes.some((t) => hasAdv(t, "iron")) ? 8 : 0), 0, 100);
+    const pop = clamp(24 + Math.log10(Math.max(civ.pop, 10) / 110) * 56, 0, 100);
+    const nation = (s.states ?? []).find((n) => n.alive &&
+      tribes.some((t) => n.tribeIds.includes(t.id)));
+    const marketAvg = tribes.reduce((a, t) => a + (t.market ?? 0), 0) / tribes.length;
+    const econ = clamp(
+      civ.wealth / Math.max(civ.pop, 1) * 2.1 + marketAvg * 0.42 +
+      (nation?.currencyKind === "metal" ? 17 : nation?.currencyKind === "commodity" ? 10 : 0) +
+      (nation ? clamp(nation.outputTrend, -14, 14) * 0.4 : 0), 0, 100);
+    const cohesion = tribes.reduce((a, t) => a + (t.culture?.cohesion ?? 50), 0) / tribes.length;
+    const culture = clamp(cohesion * 0.52 + Math.min(26, Math.log10(civ.culture + 2) * 11) +
+      tribes.reduce((a, t) => a + (t.urban?.buildings.school ?? 0) * 5 +
+        (t.urban?.buildings.temple ?? 0) * 5, 0) +
+      (tribes.some((t) => hasAdv(t, "philosophy")) ? 9 : 0) +
+      (tribes.some((t) => hasAdv(t, "writing")) ? 6 : 0), 0, 100);
+    const govScore = Math.max(...tribes.map((t) =>
+      t.gov === "hereditary" ? 52 : t.gov === "council" ? 46 :
+      t.gov === "chiefdom" ? 42 : 30));
+    const inst = clamp(govScore +
+      (nation ? (nation.polity === "alliance" ? 16 : 26) +
+        nation.laws.length * 3.4 + nation.officials.length * 1.8 : 0) +
+      (tribes.some((t) => hasAdv(t, "lawcode")) ? 8 : 0), 0, 100);
+    const score = tech * 0.26 + prod * 0.18 + pop * 0.14 +
+      econ * 0.14 + culture * 0.13 + inst * 0.15;
+    civ.eraParts = {
+      tech: Math.round(tech), prod: Math.round(prod), pop: Math.round(pop),
+      econ: Math.round(econ), culture: Math.round(culture), inst: Math.round(inst),
+    };
+    civ.eraScore = r1(score);
+    const has = (id: string) => tribes.some((t) =>
+      ADV_TECH_DEFS.some((d) => d.id === id) ? hasAdv(t, id) : hasTech(t, id));
+    const gates = [
+      true,
+      has("agriculture"),
+      has("bronze"),
+      has("iron"),
+      has("writing") && !!nation &&
+        tribes.some((t) => (t.urban?.tier ?? 0) >= 3),
+    ];
+    let target = 0;
+    for (let i = 1; i <= 4; i++) {
+      if (score >= (ERA_SCORE[i] as number) && gates[i]) target = i;
+    }
+    const current = civ.eraIdx ?? 0;
+    if (target > current) {
+      civ.eraIdx = target;
+      if (!silent) {
+        addEvent(s, "时代", `${civ.name}进入${ERAS[target]}`,
+          `科技、生产力、人口、经济、文化与制度共同跨过门槛（综合${score.toFixed(0)}分），${civ.name}进入${ERAS[target]}。` +
+          `${nation ? `${nation.name}的城市与律法是这一跃升的骨架。` : ""}周边文明开始传颂他们的名字。`,
+          civ.id);
+        addChronicle(s, "时代", `${civ.name}进入${ERAS[target]}`);
+        const leader = members.find((p) => p.id === nation?.rulerId) ??
+          members.sort((a, b) => (b.fame ?? 0) - (a.fame ?? 0))[0];
+        if (leader) {
+          addDeed(leader, `${s.year}年带领${civ.name}进入${ERAS[target]}`);
+          leader.fame = clamp((leader.fame ?? 0) + 9, 0, 100);
+        }
+      }
+    } else if (target < current &&
+        (score < (ERA_SCORE[current] as number) - 7 || !gates[current])) {
+      civ.eraIdx = target;
+      if (!silent) {
+        addEvent(s, "时代", `${civ.name}倒退回${ERAS[target]}`,
+          `灾难、制度崩溃或知识失传让${civ.name}的综合发展跌至${score.toFixed(0)}分，它从${ERAS[current]}倒退回${ERAS[target]}。废墟与传说提醒后人：文明并非单行道。`,
+          civ.id);
+        addChronicle(s, "时代", `${civ.name}倒退回${ERAS[target]}`);
+      }
+    }
+    void r;
+  }
+}
+
+// ---- historical figures: living evaluation & legacy ----
+function tickFigures(s: WorldState, r: Rng) {
+  for (const f of s.figures ?? []) {
+    if (f.evaluation == null) f.evaluation = clamp(38 + f.fame * 0.55, 5, 97);
+    const civ = s.civs.find((c) => c.id === f.civId);
+    const nation = (s.states ?? []).find((n) => n.name === f.stateName);
+    let drift = 0;
+    if (nation && !nation.alive) drift -= 0.7; // fallen states dim their heroes
+    if (civ && (civ.eraIdx ?? 0) >= 3) drift += 0.35; // later ages rediscover
+    if (f.roleType === "哲学家" || f.roleType === "科学家") drift += 0.3;
+    if (f.roleType === "君主" && nation && nation.satisfaction < 36) drift -= 0.5;
+    const before = f.evaluation;
+    f.evaluation = clamp(f.evaluation + drift + r.range(-0.5, 0.5), 3, 98);
+    const band = (v: number) => v >= 78 ? "被后世奉为圣贤" : v >= 60 ? "备受推崇"
+      : v >= 44 ? "评价中肯" : v >= 28 ? "争议渐起" : "多被批判";
+    if (band(before) !== band(f.evaluation)) {
+      f.evalNote = `${s.year}年，${band(f.evaluation)}`;
+      if (r.chance(0.4)) {
+        addEvent(s, "人物", `后世重新评价${f.name}`,
+          `随着时代变迁，${f.title}${f.name}（${f.bornYear}–${f.diedYear ?? "?"}年）的历史评价发生变化：如今${band(f.evaluation)}。其思想与事迹仍在${f.tribeName}的后代中流传。`,
+          f.civId);
+      }
+    }
+  }
+  // legacy: remembered figures keep teaching their home tribe
+  for (const tribe of aliveTribes(s)) {
+    const remembered = (s.figures ?? []).filter((f) =>
+      f.tribeName === tribe.name && (f.evaluation ?? 0) > 58);
+    if (remembered.length && tribe.culture) {
+      tribe.culture.cohesion = clamp(tribe.culture.cohesion + 0.24, 5, 100);
+      for (const def of ADV_TECH_DEFS) {
+        const slot = tribe.advTechs?.[def.id];
+        if (slot && slot.m < 22) slot.xp += remembered.length * 2.4;
+      }
+    }
+  }
+  // promote living notables into the archive before they are forgotten
+  for (const n of (s.states ?? []).filter((x) => x.alive)) {
+    const ruler = s.residents.find((p) => p.id === n.rulerId);
+    if (ruler && (ruler.fame ?? 0) > 42 &&
+        !(s.figures ?? []).some((f) => f.id === ruler.id)) {
+      s.figures.push({
+        id: ruler.id, name: ruler.name, house: ruler.house,
+        tribeName: tribeById(s, ruler.tribeId ?? -1)?.name ?? "",
+        civId: ruler.civId, bornYear: ruler.bornYear, diedYear: null,
+        title: ruler.title ?? `${n.name}统治者`, job: ruler.job,
+        deeds: [...(ruler.deeds ?? [])], fame: ruler.fame ?? 0,
+        roleType: "君主", evaluation: clamp(40 + (ruler.fame ?? 0) * 0.5, 5, 97),
+        evalNote: "在位期间的评价", stateName: n.name,
+        achievements: [...(ruler.deeds ?? [])],
+      });
+    }
+  }
+  if ((s.figures ?? []).length > 140) {
+    s.figures = [...s.figures].sort((a, b) =>
+      (b.evaluation ?? 0) - (a.evaluation ?? 0)).slice(0, 140);
+  }
+}
+
+// ---- seasonal & yearly orchestration ----
+function tickStateSeason(s: WorldState, r: Rng) {
+  ensureStateLayer(s, r);
+  for (const tribe of aliveTribes(s)) tickUrbanSeason(s, r, tribe);
+  for (const n of (s.states ?? []).filter((x) => x.alive)) {
+    // prune dead members, refresh headline numbers
+    n.tribeIds = n.tribeIds.filter((id) => tribeById(s, id)?.alive);
+    if (!n.tribeIds.length) {
+      dissolveState(s, r, n, "成员部落全部消亡");
+      continue;
+    }
+    if (!n.tribeIds.includes(n.capitalTribeId)) {
+      const next = n.tribeIds.map((id) => tribeById(s, id))
+        .filter((t): t is Tribe => !!t)
+        .sort((a, b) => tribePopOf(tribeMembers(s, b.id)) -
+          tribePopOf(tribeMembers(s, a.id)))[0] as Tribe;
+      n.capitalTribeId = next.id;
+      n.capitalName = next.cityName;
+      addEvent(s, "国家", `${n.name}迁都${next.cityName}`,
+        `旧都陷落或衰败，${n.name}的宫廷与档案迁往${next.cityName}。`, n.civId);
+    }
+    n.pop = n.tribeIds.reduce((a, id) =>
+      a + tribePopOf(tribeMembers(s, id)), 0);
+    n.landCells = n.tribeIds.reduce((a, id) =>
+      a + (tribeById(s, id)?.landCells ?? 0), 0);
+    const rulerAlive = s.residents.some((p) => p.id === n.rulerId &&
+      p.tribeId != null && n.tribeIds.includes(p.tribeId));
+    if (!rulerAlive) succession(s, r, n);
+  }
+}
+function tickStateYear(s: WorldState, r: Rng) {
+  ensureStateLayer(s, r);
+  tickFormation(s, r);
+  for (const n of [...(s.states ?? [])].filter((x) => x.alive)) {
+    if (!n.alive) continue;
+    appointOfficials(s, r, n, true);
+    tickEconomy(s, r, n);
+    tickLawsAndCourt(s, r, n);
+    tickNationPolitics(s, r, n);
+  }
+  tickStateDiplomacy(s, r);
+  tickFigures(s, r);
+  judgeEras(s, r);
+  // settlement building growth paid from the tribe store
+  for (const tribe of aliveTribes(s)) {
+    for (const st of tribe.settlements ?? []) {
+      if (st.pop < 150 || r.chance(0.45)) continue;
+      const want: BuildingKind = !st.buildings.market && (tribe.market ?? 0) > 30
+        ? "market" : !st.buildings.housing ? "housing"
+        : !st.buildings.granary && tribe.store.food > 500 ? "granary" : "housing";
+      const def = BUILDING_DEFS[want];
+      const afford = Object.entries(def.cost).every(([k, v]) =>
+        tribe.store[k as ResourceKind] > (v as number) * 1.6);
+      if (!afford || (st.buildings[want] ?? 0) >= 2) continue;
+      for (const [k, v] of Object.entries(def.cost)) {
+        tribe.store[k as ResourceKind] -= v as number;
+      }
+      st.buildings[want] = (st.buildings[want] ?? 0) + 1;
+      if (r.chance(0.5)) {
+        addEvent(s, "城市", `${st.name}建成${BUILDING_LABELS[want]}`,
+          `${tribe.name}的聚落${st.name}（${CITY_TIER_LABELS[st.tier]}，约${Math.round(st.pop)}人）用运来的木石建成${BUILDING_LABELS[want]}。`,
+          tribe.civId);
+      }
+    }
+    updateUrban(s, tribe);
+  }
+}
