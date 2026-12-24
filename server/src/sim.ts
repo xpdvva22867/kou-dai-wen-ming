@@ -1629,7 +1629,7 @@ function tickTribeSeason(s: WorldState, r: Rng, tribe: Tribe) {
       p.energy = clamp(p.energy + 6, 0, 100);
     } else if (action === "social") {
       p.morale = clamp(p.morale + r.range(3, 9), 0, 100);
-      if (!p.spouseId && p.age >= 16 && p.age <= 48 && r.chance(0.24)) {
+      if (!p.spouseId && p.age >= 16 && p.age <= 48 && r.chance(0.2)) {
         // partners are chosen by existing affinity, character fit and means
         const candidates = members.filter((q) => q.id !== p.id && !q.spouseId &&
           q.sex !== p.sex && q.age >= 16 && q.age <= 48 && Math.abs(q.age - p.age) < 16 &&
@@ -1832,7 +1832,7 @@ function tickTribeSeason(s: WorldState, r: Rng, tribe: Tribe) {
   // ---- family & births: gated by food, housing, health, carrying capacity ----
   const aliveMembers = tribeMembers(s, tribe.id);
   householdFission(s, r, tribe, aliveMembers);
-  const carrying = localFood * 2.9 + tribe.buildings.farms * 165 + tribe.herd * 3.4 + 220;
+  const carrying = localFood * 1.6 + tribe.buildings.farms * 125 + tribe.herd * 3.2 + 160;
   const birthClimate = clamp(
     (foodRatio - 0.4) * 1.2 +
     (housingCap >= pop * 0.95 ? 0.36 : housingCap >= pop * 0.72 ? 0.04 : -0.32) +
@@ -1848,7 +1848,7 @@ function tickTribeSeason(s: WorldState, r: Rng, tribe: Tribe) {
         const parents = father ? [p, father] : [p];
         // a household agent stands for several women; its births scale
         // with household size instead of being capped at one baby
-        const babies = 1 + (p.n > 2.6 ? Math.floor((p.n - 1) * r.range(0.15, 0.5)) : 0);
+        const babies = 1 + (p.n > 4 ? Math.floor((p.n - 1) * r.range(0.08, 0.3)) : 0);
         if (s.residents.length >= MAX_AGENTS && !freeAgentSlot(s, tribe)) {
           p.n = Math.round((p.n + babies) * 100) / 100; // newborns join the household
           tribe.births += babies;
@@ -1873,9 +1873,9 @@ function tickTribeSeason(s: WorldState, r: Rng, tribe: Tribe) {
     }
     const spouse = s.residents.find((q) => q.id === p.spouseId);
     if (!spouse || spouse.age > 60) continue;
-    const chance = clamp(0.083 * birthClimate *
+    const chance = clamp(0.06 * birthClimate *
       (p.health > 58 ? 1 : 0.4) * (p.hunger < 64 ? 1 : 0.32) *
-      (p.children >= 7 ? 0.45 : 1) * Math.pow(Math.min(p.n, 9), 0.55), 0, 0.26);
+      (p.children >= 7 ? 0.45 : 1) * Math.pow(Math.min(p.n, 9), 0.45), 0, 0.2);
     if (r.chance(chance)) { p.preg = 3; p.pregBy = spouse.id; }
   }
 
@@ -1991,8 +1991,8 @@ function tribeDynamics(s: WorldState, r: Rng) {
     // how many living tribes the world can sustainably simulate; beyond
     // that, pressure resolves through migration, settlements and states.
     const livingTribes = s.tribes.filter((t) => t.alive).length;
-    if (pop > 260 && (pressure > 1.0 || pop > 520) && sinceMove > 8 &&
-        livingTribes < 60 && r.chance(0.13)) {
+    if (pop > 300 && (pressure > 1.05 || pop > 720) && sinceMove > 8 &&
+        livingTribes < 52 && r.chance(0.12)) {
       const site = bestCampSite(s, r, tribe.x, tribe.y, 6, 13);
       if (!site) continue;
       // who leaves is social: the discontented, the ambitious and those
@@ -2030,8 +2030,8 @@ function tribeDynamics(s: WorldState, r: Rng) {
       const capitalDist = distW(civ.x, civ.y, site.x, site.y);
       const civTribes = s.tribes.filter((t) => t.alive && t.civId === civ.id).length;
       const livingCivs = s.civs.filter((c) => c.alive).length;
-      if (capitalDist > 14 && movedPop > 100 && livingCivs < 48 &&
-          r.chance(civTribes >= 3 ? 0.65 : 0.5)) {
+      if (capitalDist > 9 && movedPop > 80 && livingCivs < 48 &&
+          r.chance(civTribes >= 3 ? 0.75 : 0.6)) {
         ownerCiv = makeCiv(s, r, Math.round(movedPop), { x: site.x, y: site.y }, civ);
         s.relations[relKey(civ.id, ownerCiv.id)] = Math.round(r.range(8, 34));
       }
@@ -2069,6 +2069,33 @@ function tribeDynamics(s: WorldState, r: Rng) {
         `${Math.round(movedPop)}名族人因土地与住房压力离开${tribe.cityName}，在${child.cityName}建立${child.name}` +
         `${leader ? `，推选${leader.name}为首领` : ""}。${ownerCiv.id !== civ.id ? `他们自此成为独立文明${ownerCiv.name}。` : "两个部落仍同属一个文明。"}`,
         ownerCiv.id);
+    }
+    // gradual secession: a large tribe far from the capital, with its own
+    // drifted culture and institutions, eventually stops calling itself
+    // part of the mother civilization and stands alone as a new one.
+    const civTribesNow = s.tribes.filter((t) => t.alive && t.civId === civ.id);
+    const capitalDistNow = distW(civ.x, civ.y, tribe.x, tribe.y);
+    if (tribe.alive && civTribesNow.length >= 3 &&
+        pop > 130 && pop < civ.pop * 0.45 && capitalDistNow > 10 &&
+        s.year - tribe.foundedYear > 10 &&
+        s.civs.filter((c) => c.alive).length < 48) {
+      const mainTribe = [...civTribesNow].sort((a, b) =>
+        tribePopOf(tribeMembers(s, b.id)) - tribePopOf(tribeMembers(s, a.id)))[0];
+      const identity = (tribe.cultureDrift ?? 0) +
+        (mainTribe && tribe.gov !== mainTribe.gov ? 16 : 0) +
+        (capitalDistNow - 12) * 2.2 +
+        clamp((tribe.unrest ?? 20) - 30, 0, 30) * 0.5;
+      if (r.chance(clamp(0.006 + identity / 1800, 0.006, 0.045))) {
+        const newCiv = makeCiv(s, r, Math.round(pop),
+          { x: Math.round(tribe.x), y: Math.round(tribe.y) }, civ);
+        tribe.civId = newCiv.id;
+        for (const p of members) p.civId = newCiv.id;
+        s.relations[relKey(civ.id, newCiv.id)] = Math.round(r.range(-4, 30));
+        addEvent(s, "独立", `${tribe.name}自立为${newCiv.name}`,
+          `${tribe.cityName}距${civ.name}的中心太远，口音、习俗与治理早已自成一格。` +
+          `${Math.round(pop)}名族人在篝火前宣布：从今以后，他们是${newCiv.name}。`,
+          newCiv.id);
+      }
     }
   }
   // unaffiliated wanderers band together into a new tribe
@@ -2635,8 +2662,8 @@ function factionSplit(s: WorldState, r: Rng, tribe: Tribe, challenger: Resident,
   // a secession far from the old capital, with enough people to stand
   // alone, becomes a new civilization rather than a rebellious province
   let ownerCiv = civ;
-  if (distW(civ.x, civ.y, site.x, site.y) > 13 && movedPop > 85 &&
-      s.civs.filter((c) => c.alive).length < 48 && r.chance(0.45)) {
+  if (distW(civ.x, civ.y, site.x, site.y) > 9 && movedPop > 70 &&
+      s.civs.filter((c) => c.alive).length < 48 && r.chance(0.55)) {
     ownerCiv = makeCiv(s, r, Math.round(movedPop), { x: site.x, y: site.y }, civ);
     s.relations[relKey(civ.id, ownerCiv.id)] = Math.round(r.range(-32, -6));
   }
