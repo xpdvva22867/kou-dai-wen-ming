@@ -1209,6 +1209,9 @@ function HistoryPanel({ state }: { state: WorldState }) {
   const points = hist.map((h, i) =>
     `${(i / Math.max(1, hist.length - 1)) * 320},${110 - (h.pop / maxPop) * 96}`).join(" ");
   const alive = state.civs.filter((c) => c.alive);
+  // diplomacy graph stays readable (and light) when many civilizations live:
+  // chart the strongest fourteen, the rest are in the ranking/museum lists
+  const diploCivs = [...alive].sort((a, b) => b.pop - a.pop).slice(0, 14);
   return (
     <div>
       <h2 className="font-display text-xl font-black">历史与观察</h2>
@@ -1316,15 +1319,15 @@ function HistoryPanel({ state }: { state: WorldState }) {
       {sub === "diplo" && (
         <div className="mt-4">
           <svg viewBox="0 0 320 240" className="w-full rounded-2xl bg-black/25" role="img" aria-label="国家外交关系图">
-            {alive.map((a, i) => alive.slice(i + 1).map((b) => {
-              const pa = nodePos(i, alive.length), pb = nodePos(alive.indexOf(b), alive.length);
+            {diploCivs.map((a, i) => diploCivs.slice(i + 1).map((b) => {
+              const pa = nodePos(i, diploCivs.length), pb = nodePos(diploCivs.indexOf(b), diploCivs.length);
               const rel = relationOf(state, a.id, b.id);
               return <line key={`${a.id}-${b.id}`} x1={pa.x} y1={pa.y} x2={pb.x} y2={pb.y}
                 stroke={rel > 15 ? "#2ea86b" : rel < -15 ? "#e4572e" : "#5a7186"}
                 strokeWidth={1 + Math.abs(rel) / 34} strokeDasharray={rel < -45 ? "5 4" : undefined} />;
             }))}
-            {alive.map((c, i) => {
-              const p = nodePos(i, alive.length);
+            {diploCivs.map((c, i) => {
+              const p = nodePos(i, diploCivs.length);
               return (
                 <g key={c.id}>
                   <circle cx={p.x} cy={p.y} r="17" fill={c.color} stroke="#fff" strokeWidth="1.5" />
@@ -1334,7 +1337,8 @@ function HistoryPanel({ state }: { state: WorldState }) {
               );
             })}
           </svg>
-          <p className="mt-2 text-xs text-[var(--dim)]">绿线盟友/友好 · 灰线中立 · 红线紧张/敌对（虚线为战争边缘）</p>
+          <p className="mt-2 text-xs text-[var(--dim)]">绿线盟友/友好 · 灰线中立 · 红线紧张/敌对（虚线为战争边缘）
+            {alive.length > diploCivs.length ? ` · 图中为人口最强的${diploCivs.length}个文明（共${alive.length}个存活）` : ""}</p>
         </div>
       )}
 
