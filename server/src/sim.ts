@@ -2440,10 +2440,16 @@ function onResidentDeath(s: WorldState, p: Resident, cause: string) {
       }
       if (!Array.isArray(s.figures)) s.figures = [];
       if (!s.figures.some((f) => f.id === p.id)) {
+        const nation = (s.states ?? []).find((n) => n.id === tribe.stateId);
         s.figures.push({
           id: p.id, name: p.name, house: p.house, tribeName: tribe.name,
           civId: p.civId, bornYear: p.bornYear, diedYear: s.year,
           title: p.title, job: p.job, deeds: [...(p.deeds ?? [])], fame: p.fame ?? 0,
+          roleType: figureRoleType(p, nation?.rulerId === p.id),
+          evaluation: clamp(38 + (p.fame ?? 0) * 0.55, 5, 97),
+          evalNote: "同时代人的评价",
+          stateName: nation?.name,
+          achievements: [...(p.deeds ?? [])],
         });
         if (s.figures.length > 120) s.figures.splice(0, s.figures.length - 120);
       }
@@ -3029,24 +3035,15 @@ function tickYearBody(s: WorldState, r: Rng) {
   s.climate = Math.max(-1, Math.min(1, s.climate + r.range(-0.02, 0.02)));
   const alive = s.civs.filter((c) => c.alive);
 
+  tickStateYear(s, r); // states, economy, law, diplomacy, era judgement
   for (const civ of alive) {
-    const eraBefore = eraOf(civ.tech);
     // population / food / wealth / stability / military are aggregates of the
     // resident layer (computed each season); nothing grows here by itself.
     aggregateCiv(s, civ);
-    const era = eraOf(civ.tech);
+    const era = civ.eraIdx ?? 0;
     const tribes = s.tribes.filter((t) => t.civId === civ.id && t.alive);
     const socialLabor = tribes.reduce((a, t) => a + (t.labor.social ?? 0) + (t.labor.teach ?? 0), 0);
     civ.culture += socialLabor * 0.012 + era * 0.04;
-    if (era > eraBefore) {
-      civ.government = era >= 5 ? r.pick(GOVS.slice(3)) : civ.government;
-      addEvent(s, "时代", `${civ.name}进入${ERAS[era]}`, `${civ.name}跨过门槛，${ERAS[era]}的晨光照在${civ.cities[0]?.name ?? "都城"}上空。周边文明开始传颂他们的名字。`, civ.id);
-      const leader = s.people.find((p) => p.id === civ.leaderId);
-      if (leader) leader.achievements.push(`带领${civ.name}进入${ERAS[era]}`);
-      for (const o of alive) if (o.id !== civ.id) {
-        s.relations[relKey(civ.id, o.id)] = Math.max(-100, Math.min(100, relationOf(s, civ.id, o.id) + r.range(-4, 7)));
-      }
-    }
     // later-era inventions are driven by residents' research labour, not time
     const researchers = tribes.reduce((a, t) => a + (t.labor.research ?? 0), 0);
     if (era >= 1 && researchers > 2 && r.chance(clamp(researchers / 430, 0.015, 0.18))) {
@@ -3060,15 +3057,28 @@ function tickYearBody(s: WorldState, r: Rng) {
         if (talent && r.chance(0.6)) talent.achievements.push(`发明${inv}`);
       }
     }
-    // revolution: misery in the tribes boils over into the civilization
+    // revolution: misery boils over; inside a state it becomes a regime
+    // crisis handled by the state layer (reform, coup or collapse)
     if (civ.stability < 20 && civ.pop > 500 && r.chance(0.05)) {
       const deaths = damageCiv(s, r, civ, 0.05, "在动荡中死去");
-      const old = s.people.find((p) => p.id === civ.leaderId);
-      if (old) { old.alive = false; old.diedYear = s.year; }
-      const nl = makePerson(s, r, civ, "领袖"); civ.leaderId = nl.id;
-      civ.government = r.pick(GOVS);
-      for (const t of tribes) t.morale = clamp(t.morale + 14, 0, 100);
-      addEvent(s, "革命", `${civ.name}爆发革命`, `饥饿与不满点燃了${civ.name}，约${Math.round(deaths)}人在动荡中死去。${nl.name}登上权力之巅，政体变为${civ.government}，仓库在混乱中受损。`, civ.id);
+      const nation = (s.states ?? []).find((n) => n.alive &&
+        tribes.some((t) => n.tribeIds.includes(t.id)));
+      if (nation) {
+        nation.legitimacy = clamp(nation.legitimacy - 26, 0, 100);
+        nation.satisfaction = clamp(nation.satisfaction - 14, 0, 100);
+        nation.crisisYears += 2;
+        addEvent(s, "革命", `${nation.name}爆发动荡`,
+          `饥饿与不满点燃了${nation.name}，约${Math.round(deaths)}人在动荡中死去。${nation.rulerName}的统治摇摇欲坠，改革、政变或分裂都可能接踵而至。`, civ.id);
+        addChronicle(s, "革命", `${nation.name}爆发动荡，统治合法性崩塌`);
+      } else {
+        for (const t of tribes) {
+          t.morale = clamp(t.morale + 10, 0, 100);
+          t.unrest = clamp((t.unrest ?? 30) - 18, 0, 100);
+          t.legitimacy = clamp((t.legitimacy ?? 50) - 16, 0, 100);
+        }
+        addEvent(s, "革命", `${civ.name}爆发动荡`,
+          `饥饿与不满点燃了${civ.name}，约${Math.round(deaths)}人在动荡中死去。旧首领的威望扫地，各部落重新推举领袖。`, civ.id);
+      }
     }
     // hidden discoveries
     for (const ruin of s.ruins) {
@@ -3085,12 +3095,12 @@ function tickYearBody(s: WorldState, r: Rng) {
       }
     }
     // creator research / breakthrough at high eras
-    if (era >= 7 && r.chance(0.01) && !s.discoveries.some((d) => d.includes("造物主观测"))) {
+    if (civ.tech >= 520 && era >= 4 && r.chance(0.01) && !s.discoveries.some((d) => d.includes("造物主观测"))) {
       s.discoveries.push(`造物主观测计划（${s.year}年 · ${civ.name}）`);
       civ.faith = Math.min(100, civ.faith + 12);
       addEvent(s, "发现", `${civ.name}开始研究造物主的存在`, `他们的仪器捕捉到了世界之外的注视。宗教与科学第一次站在同一张桌前。`, civ.id);
     }
-    if (era >= 8 && r.chance(0.008) && !s.discoveries.some((d) => d.includes("外星"))) {
+    if (civ.tech >= 820 && era >= 4 && r.chance(0.008) && !s.discoveries.some((d) => d.includes("外星"))) {
       s.discoveries.push(`外星文明接触（${s.year}年 · ${civ.name}）`);
       civ.tech += 40;
       addEvent(s, "接触", `${civ.name}收到来自星海的信号`, `信号重复着质数序列。${civ.name}向深空回以问候，文明的边界从此不再是天空。`, civ.id);
@@ -3118,7 +3128,7 @@ function tickYearBody(s: WorldState, r: Rng) {
     const civ = r.pick(civs);
     const explorers = s.tribes.filter((t) => t.civId === civ.id && t.alive)
       .reduce((a, t) => a + (t.labor.explore ?? 0), 0);
-    if (eraOf(civ.tech) >= 2 && explorers > 3) {
+    if ((civ.eraIdx ?? 0) >= 2 && explorers > 3) {
       const tribe = s.tribes.find((t) => t.civId === civ.id && t.alive);
       let found = 0;
       for (const nd of s.nodes) if (!nd.known && r.chance(0.05)) { nd.known = true; found++; }
@@ -3229,12 +3239,24 @@ export function godAction(
     }
     case "grantTech": {
       if (!civ) throw new Error("请选择一个文明");
-      const before = eraOf(civ.tech);
+      const before = civ.eraIdx ?? 0;
       // revelation lands as real knowledge in residents' heads
       const tribe = civTribes[0];
       const unknown = TECH_DEFS.filter((d) => !tribe || !hasTech(tribe, d.id));
+      const unknownAdv = tribe ? ADV_TECH_DEFS.filter((d) =>
+        !hasAdv(tribe, d.id) && advPrereqMet(tribe, d)) : [];
       let taught = "";
-      if (tribe && unknown.length) {
+      if (tribe && !unknown.length && unknownAdv.length) {
+        const def = unknownAdv[0] as AdvTechDef;
+        const slot = tribe.advTechs[def.id] ?? { m: 0, xp: 0 };
+        slot.m = Math.max(slot.m, 34); slot.xp = Math.max(slot.xp, def.threshold);
+        tribe.advTechs[def.id] = slot;
+        const learners = s.residents.filter((q) => q.tribeId === tribe.id && q.age >= 14)
+          .sort((a, b) => b.skills[def.domain] - a.skills[def.domain]).slice(0, 14);
+        for (const q of learners) if (!q.techs.includes(def.id)) q.techs.push(def.id);
+        if (!civ.inventions.includes(def.name)) civ.inventions.push(def.name);
+        taught = def.name;
+      } else if (tribe && unknown.length) {
         const def = unknown[0] as TechDef;
         const slot = tribe.techs[def.id] ?? { m: 0, xp: 0 };
         slot.m = Math.max(slot.m, 34); slot.xp = Math.max(slot.xp, def.threshold);
@@ -3245,12 +3267,13 @@ export function godAction(
         if (!civ.inventions.includes(def.name)) civ.inventions.push(def.name);
         taught = def.name;
       } else {
-        civ.tech += 10 + eraOf(civ.tech) * 7;
+        civ.tech += 10 + (civ.eraIdx ?? 0) * 7;
       }
       faithUp(civ, 6);
       aggregateCiv(s, civ);
       text = `造物主向${civ.name}的梦境注入知识${taught ? `，族人醒来便掌握了${taught}` : "，科技跃进"}。`;
-      addEvent(s, "神迹", `${civ.name}获得天启`, `匠人与长者在同一夜梦见相同的手法与图纸${taught ? `——${taught}就此传入部落，将由传授扩散到每个家庭` : ""}。${eraOf(civ.tech) > before ? `文明就此踏入${ERAS[eraOf(civ.tech)]}！` : "知识的边界被向前推了一大步。"}`, civ.id);
+      judgeEras(s, r);
+      addEvent(s, "神迹", `${civ.name}获得天启`, `匠人与长者在同一夜梦见相同的手法与图纸${taught ? `——${taught}就此传入部落，将由传授扩散到每个家庭` : ""}。${(civ.eraIdx ?? 0) > before ? `文明就此踏入${ERAS[civ.eraIdx ?? 0]}！` : "知识的边界被向前推了一大步。"}`, civ.id);
       break;
     }
     case "grantWealth": {
@@ -3737,7 +3760,7 @@ function dispatchCaravans(s: WorldState, r: Rng) {
     for (const b of tribes) {
       if (b.id === a.id) continue;
       const dist = distW(a.x, a.y, b.x, b.y);
-      if (dist > 25) continue;
+      if (dist > 25 + (a.urban?.buildings.port ?? 0) * 5 + (hasAdv(a, "sailing") ? 7 : 0)) continue;
       const rel = relationBetween(s, a.id, b.id);
       if (rel.score < -28 && !rel.allied) continue; // no trade with enemies
       if (s.conflicts.some((c) => c.phase === "war" &&
@@ -3756,7 +3779,9 @@ function dispatchCaravans(s: WorldState, r: Rng) {
           // mutual gain: each side sells what is cheap at home, dear abroad
           const gain = (b.prices[give] / Math.max(a.prices[give], 0.05)) +
             (a.prices[get] / Math.max(b.prices[get], 0.05)) - dist * 0.04 + needBonus +
-            (rel.allied ? 0.5 : 0) + (a.fair || b.fair ? 0.3 : 0);
+            (rel.allied ? 0.5 : 0) + (a.fair || b.fair ? 0.3 : 0) +
+            (stateTradePact(s, a.stateId, b.stateId) ? 0.55 : 0) +
+            ((a.urban?.buildings.market ?? 0) + (b.urban?.buildings.market ?? 0)) * 0.09;
           if (!best || gain > best.gain) best = { b, give, get, gain };
         }
       }
@@ -3765,7 +3790,9 @@ function dispatchCaravans(s: WorldState, r: Rng) {
     const b = best.b;
     const popB = pops.get(b.id) ?? 0;
     const dist = distW(a.x, a.y, b.x, b.y);
-    const capacity = 90 + (a.fair ? 60 : 0) + popA * 0.12;
+    const capacity = 90 + (a.fair ? 60 : 0) + popA * 0.12 +
+      (a.urban?.buildings.port ?? 0) * 55 + (hasAdv(a, "wheel") ? 45 : 0) +
+      (a.urban?.buildings.road ?? 0) * 16;
     const giveQty = Math.round(Math.min(surplusOf(a, popA, best.give) * 0.55,
       -surplusOf(b, popB, best.give) * 0.8, capacity));
     if (giveQty < 14) continue;
@@ -3782,7 +3809,8 @@ function dispatchCaravans(s: WorldState, r: Rng) {
       id: s.nextId++, fromTribe: a.id, toTribe: b.id,
       merchantId: merchant.id, merchantName: merchant.name,
       x: a.x, y: a.y, phase: "out", progress: 0,
-      seasons: Math.max(1, Math.ceil(dist / 6.5)),
+      seasons: Math.max(1, Math.ceil(dist / (6.5 + (hasAdv(a, "wheel") ? 2.2 : 0) +
+        (a.urban?.buildings.road ?? 0) * 0.8 + (a.urban?.buildings.port ?? 0) * 1.1))),
       giveKind: best.give, giveQty, getKind: best.get, getQty,
       cargo: { [best.give]: giveQty }, startedSeason: s.seasonCount,
     };
@@ -3890,6 +3918,12 @@ function exchangeKnowledge(s: WorldState, r: Rng, a: Tribe, b: Tribe, strength: 
     if (!sa || !sb) continue;
     if (sa.m > sb.m + 18) sb.xp += def.threshold * 0.016 * strength;
     if (sb.m > sa.m + 18) sa.xp += def.threshold * 0.016 * strength;
+  }
+  for (const def of ADV_TECH_DEFS) {
+    const sa = a.advTechs?.[def.id], sb = b.advTechs?.[def.id];
+    if (!sa || !sb) continue;
+    if (sa.m > sb.m + 18) sb.xp += def.threshold * 0.014 * strength;
+    if (sb.m > sa.m + 18) sa.xp += def.threshold * 0.014 * strength;
   }
   void r;
 }
@@ -4076,6 +4110,8 @@ function tickConflicts(s: WorldState, r: Rng) {
   for (let i = 0; i < tribes.length; i++) for (let j = i + 1; j < tribes.length; j++) {
     const a = tribes[i] as Tribe, b = tribes[j] as Tribe;
     if (a.civId === b.civId) continue;
+    if (a.stateId != null && a.stateId === b.stateId) continue; // one state, one peace
+    if (statesAllied(s, a.stateId, b.stateId)) continue; // treaty alliance holds
     const dist = distW(a.x, a.y, b.x, b.y);
     if (dist > 24) continue;
     const rel = relationBetween(s, a.id, b.id);
@@ -4167,6 +4203,19 @@ function tickConflicts(s: WorldState, r: Rng) {
 }
 
 function allySupport(s: WorldState, tribe: Tribe): { strength: number; from: Tribe | null } {
+  // fellow members of the same state march together
+  if (tribe.stateId != null) {
+    const nation = (s.states ?? []).find((n) => n.id === tribe.stateId && n.alive);
+    if (nation) {
+      let strength = 0; let from: Tribe | null = null;
+      for (const tid of nation.tribeIds) {
+        if (tid === tribe.id) continue;
+        const mate = tribeById(s, tid);
+        if (mate?.alive) { strength += tribeStrength(s, mate) * 0.22; from = from ?? mate; }
+      }
+      if (strength > 0) return { strength, from };
+    }
+  }
   for (const rel of s.diplomacy ?? []) {
     if (!rel.allied) continue;
     const otherId = rel.a === tribe.id ? rel.b : rel.b === tribe.id ? rel.a : null;
@@ -4241,6 +4290,7 @@ function settleConflict(s: WorldState, r: Rng, conflict: Conflict, a: Tribe, b: 
     winner.settlements = [...(winner.settlements ?? []), ...(loser.settlements ?? [])].slice(0, 6);
     noteCultureContact(s, winner, loser, 34);
     loser.alive = false; loser.settlements = [];
+    detachTribeFromState(s, loser, "被征服融合");
     conflict.outcome = `${loser.name}并入${winner.name}`;
     relMem(s, rel, `${s.year}年，${loser.name}战败融合`);
     addEvent(s, "冲突", `${loser.name}并入${winner.name}`,
@@ -4285,6 +4335,7 @@ function settleConflict(s: WorldState, r: Rng, conflict: Conflict, a: Tribe, b: 
   }
   rel.borderPact = s.seasonCount + 60;
   rel.score = clamp(rel.score + 13, -100, 100);
+  onConflictSettled(s, r, winner, loser); // annexation / vassalage / grievance
   rel.grievance = clamp(rel.grievance - 16, 0, 100);
   conflict.outcome = `停战：${territoryNote}${reparations.length ? `，赔偿${reparations.join("、")}` : ""}`;
   relMem(s, rel, `${s.year}年停战，${territoryNote}`);
@@ -4585,6 +4636,14 @@ function generateReport(s: WorldState, initial = false) {
   const total = totalPop(s);
   const lines: string[] = [];
   lines.push(`全球人口${total.toLocaleString()}${prev ? `（${total >= prev.pop ? "较上期 +" : "较上期 "}${(total - prev.pop).toLocaleString()}）` : ""}，存活文明${s.civs.filter((c) => c.alive).length}个、部落${tribes.length}个。气候${s.climate > 0.25 ? "偏暖" : s.climate < -0.25 ? "偏冷" : "温和"}，降雨${(s.rainfall ?? 0) > 0.35 ? "丰沛" : (s.rainfall ?? 0) < -0.35 ? "稀少" : "适中"}。`);
+  const nations = (s.states ?? []).filter((n) => n.alive);
+  if (nations.length) {
+    lines.push(`国家格局：${nations.map((n) =>
+      `${n.flag.symbol}${n.name}（${POLITY_LABELS[n.polity]}，都${n.capitalName}，${Math.round(n.pop)}人，${n.currencyKind !== "none" ? n.currencyName : "以物易物"}，满意度${n.satisfaction.toFixed(0)}${n.vassalOf ? "，附属国" : ""}）`).join("；")}。`);
+  }
+  const eraLine = s.civs.filter((c) => c.alive)
+    .map((c) => `${c.name}·${ERAS[c.eraIdx ?? 0]}（${(c.eraScore ?? 0).toFixed(0)}分）`).join("、");
+  if (eraLine) lines.push(`时代分布：${eraLine}。`);
   for (const tribe of ranked.slice(0, 6)) {
     const pop = Math.round(tribePopOf(tribeMembers(s, tribe.id)));
     const leader = leaderOf(s, tribe);
@@ -4612,7 +4671,7 @@ function generateReport(s: WorldState, initial = false) {
     lines.push(`当前灾害：${s.hazards.map((h) => HAZARD_LABELS[h.kind]).join("、")}。`);
   }
   const decadeEvents = s.events.filter((e) => e.year > s.year - 10 &&
-    ["冲突", "外交", "领土", "文化", "科技", "灭亡", "时代"].includes(e.kind));
+    ["冲突", "外交", "领土", "文化", "科技", "灭亡", "时代", "国家", "王朝", "经济", "法律"].includes(e.kind));
   if (decadeEvents.length && !initial) {
     lines.push(`近十年大事：${decadeEvents.slice(-5).map((e) => `${e.year}年${e.title}`).join("；")}。`);
   }
@@ -4646,6 +4705,7 @@ function tickWorldSeason(s: WorldState, r: Rng) {
   moveCaravans(s, r);
   tickConflicts(s, r);
   tickCulture(s, r);
+  tickStateSeason(s, r); // cities, construction, succession, relief
   for (const tribe of aliveTribes(s)) {
     tribe.warExhaustion = clamp((tribe.warExhaustion ?? 0) - 0.7, 0, 100);
   }
@@ -4671,5 +4731,9 @@ export function briefingFrom(s: WorldState, fromYear: number, label: string): st
   const society = tribes.length
     ? `各部落的治理形态：${govForms || "推举制"}${topFigure && (topFigure.fame ?? 0) > 30 ? `；最负盛名的是${topFigure.name}${topFigure.title ? `（${topFigure.title}）` : ""}` : ""}。`
     : "";
-  return `${label}：世界从${fromYear}年演化到${s.year}年，全球人口${totalPop(s).toLocaleString()}，存活文明${alive.length}个、部落${tribes.length}个，最先进的部落已掌握${techsKnown}/12项原始科技${leader ? `，最强盛的是${leader.name}（${ERAS[eraOf(leader.tech)]}，${Math.round(leader.pop).toLocaleString()}人）` : ""}。${society}${worldLine}\n${highlights || "· 这段时间风平浪静"}`;
+  const nations = (s.states ?? []).filter((n) => n.alive);
+  const stateLine = nations.length
+    ? `现存国家${nations.length}个：${nations.map((n) => `${n.name}（${POLITY_LABELS[n.polity]}）`).join("、")}。`
+    : "尚无国家诞生，部落仍在积累建国的条件。";
+  return `${label}：世界从${fromYear}年演化到${s.year}年，全球人口${totalPop(s).toLocaleString()}，存活文明${alive.length}个、部落${tribes.length}个，最先进的部落已掌握${techsKnown}/12项原始科技${leader ? `，最强盛的是${leader.name}（${ERAS[leader.eraIdx ?? 0]}，${Math.round(leader.pop).toLocaleString()}人）` : ""}。${stateLine}${society}${worldLine}\n${highlights || "· 这段时间风平浪静"}`;
 }
