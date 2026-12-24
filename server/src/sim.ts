@@ -1,6 +1,30 @@
 // 口袋文明 simulation engine — deterministic, seeded, causal.
 // All world state lives in one JSON document per world; every event
 // mutates real state (population, food, wealth, tech, relations...).
+// Newer layers live in dedicated modules and are wired in here:
+//   culture.ts  — religions, languages, ideologies
+//   academia.ts — education, research, schools of thought, works
+//   heritage.ts — wonders, heritage ruins, archaeology
+//   archive.ts  — permanent history archive queue (flushed to the DB)
+import { pushArchive, type ArchiveEntry, type ArchiveIds } from "./archive";
+import {
+  ensureCultureLayer, godReligionShock, languageDistance, tickCultureYear,
+  type EduState, type Idea, type Language, type Religion, type ResearchProject,
+  type SimCtx, type ThoughtSchool, type Work, type Wonder,
+} from "./culture";
+import { tickAcademiaYear } from "./academia";
+import { tickHeritageYear } from "./heritage";
+export {
+  RELIGION_KIND_LABELS, LANGUAGE_STATUS_LABELS, SCRIPT_LABELS, IDEA_LABELS,
+  WORK_KIND_LABELS, WONDER_LABELS, WONDER_PHASE_LABELS,
+  dominantReligionId, religionById, languageById, languageDistance,
+} from "./culture";
+export type {
+  Religion, Language, Idea, ThoughtSchool, ResearchProject, Work, Wonder,
+  Artifact, EduState, ReligionKind, LanguageStatus, IdeaKind, WorkKind,
+  WonderKind, WonderPhase,
+} from "./culture";
+export type { ArchiveEntry } from "./archive";
 
 export const W = 76;
 export const H = 46;
@@ -11,9 +35,9 @@ export const H = 46;
 // regress when the score collapses. `civ.tech` remains the underlying
 // knowledge stock that feeds the technology component.
 export const ERAS = [
-  "原始时代", "新石器时代", "青铜时代", "铁器时代", "古典文明时代",
+  "原始时代", "新石器时代", "青铜时代", "铁器时代", "古典文明时代", "中世纪时代",
 ] as const;
-export const ERA_SCORE = [0, 32, 52, 68, 82]; // composite score thresholds
+export const ERA_SCORE = [0, 32, 52, 68, 82, 90]; // composite score thresholds
 export const ERA_TECH = ERA_SCORE;
 
 const INVENTIONS: Record<number, string[]> = {
@@ -22,6 +46,7 @@ const INVENTIONS: Record<number, string[]> = {
   2: ["青铜冶炼", "车轮", "文字雏形", "帆船", "历法"],
   3: ["铁器锻造", "水车", "拱桥", "排水渠", "油灯"],
   4: ["几何学", "图书馆", "剧场", "输水道", "天文台"],
+  5: ["纸张", "印刷术", "水力磨坊", "航海图", "城市卫生"],
 };
 
 export type Biome = "deep" | "sea" | "beach" | "grass" | "forest" | "desert" | "hill" | "mountain" | "snow" | "swamp";
@@ -48,6 +73,9 @@ export interface Civ {
   // era judgement (state layer; migrated for old saves)
   eraIdx: number; eraScore: number;
   eraParts: { tech: number; prod: number; pop: number; econ: number; culture: number; inst: number };
+  // culture layer: dominant faith/tongue of the living tribes
+  religionId?: number | null; languageId?: number | null;
+  heritageDone?: boolean;
 }
 export interface Person {
   id: number; name: string; civId: number; age: number; role: string;
@@ -58,7 +86,19 @@ export interface Person {
 export interface WorldEvent {
   id: number; year: number; kind: string; title: string; body: string; civId: number | null;
 }
-export interface Ruin { id: number; x: number; y: number; name: string; kind: string; discovered: boolean; discoveredYear: number | null }
+export interface Ruin {
+  id: number; x: number; y: number; name: string; kind: string;
+  discovered: boolean; discoveredYear: number | null;
+  // heritage layer: ruins of real fallen cities/temples/wonders carry
+  // their origin, artifacts and sleeping knowledge for archaeology
+  originCivId?: number | null; originName?: string; foundedYear?: number;
+  condition?: number; heritageKind?: string;
+  artifacts?: import("./culture").Artifact[];
+  excavation?: number; excavatedByTribeId?: number | null;
+  reusedByTribeId?: number | null;
+  knowledgeTechId?: string | null; knowledgeLanguageId?: number | null;
+  knowledgeRecovered?: boolean;
+}
 
 // ---------- primitive resident layer ----------
 // Individual residents live in tribes (sub-units of civilizations). Tribe
@@ -128,12 +168,17 @@ export const PERS_LABELS: Record<PersKey, string> = {
 };
 export type JobKind = "hunter" | "gatherer" | "fisher" | "farmer" | "artisan"
   | "builder" | "healer" | "explorer" | "herder" | "elder" | "leader" | "child" | "none"
-  | "merchant" | "official" | "scholar";
+  | "merchant" | "official" | "scholar"
+  | "teacher" | "physician" | "astronomer" | "mathematician" | "philosopher"
+  | "priest" | "artist" | "scribe";
 export const JOB_LABELS: Record<JobKind, string> = {
   hunter: "猎人", gatherer: "采集者", fisher: "渔夫", farmer: "农民",
   artisan: "工匠", builder: "建筑师", healer: "医者", explorer: "探索者",
   herder: "牧人", elder: "长老", leader: "首领", child: "孩童", none: "无固定职业",
   merchant: "商人", official: "官员", scholar: "学者",
+  teacher: "教师", physician: "医师", astronomer: "天文学家",
+  mathematician: "数学家", philosopher: "哲学家", priest: "祭司",
+  artist: "艺术家", scribe: "书吏",
 };
 export type BondKind = "kin" | "friend" | "love" | "rival" | "hate" | "trust";
 export const BOND_LABELS: Record<BondKind, string> = {
@@ -233,6 +278,10 @@ export interface Resident {
   stash: Store; goods: number; bonds: Bond[]; mems: string[];
   mentorId: number | null; fame: number; deeds: string[];
   title: string | null; house: string; rank: number; // wealth percentile in tribe
+  // culture layer: personal faith, literacy, schooling; notable people
+  // keep a stable individual identity and are never merged away
+  religionId?: number | null; literacy?: number; schooling?: number;
+  notable?: boolean;
 }
 export interface Tribe {
   id: number; civId: number; name: string; x: number; y: number;
@@ -264,6 +313,15 @@ export interface Tribe {
   stateId: number | null;
   stateStreak: number; // years the founding conditions have held
   indepPressure: number; // separatist pressure inside a state
+  // culture layer
+  religionShares?: Record<string, number>; // religionId -> share of tribe
+  languageId?: number | null;
+  edu?: EduState;
+  ideaShares?: Record<string, number>; // idea kind -> share of tribe
+  religionShock?: { kind: string; year: number; benevolent: boolean };
+  defenseBonus?: number; // great-wall wonder effect
+  irrigationBonus?: number; // great-irrigation wonder effect
+  heritageDone?: boolean;
 }
 export interface ResourceNode {
   id: number; x: number; y: number; kind: NodeKind;
@@ -303,6 +361,16 @@ export interface WorldState {
   // state layer (v3; older saves migrate in place)
   stateVersion: number; states: Nation[]; stateRelations: StateRelation[];
   federations: Federation[]; chronicle: ChronicleEntry[];
+  // culture layer (v4; older saves migrate in place): religions,
+  // languages, education/research, works, wonders, ideas, plus the
+  // permanent-archive queue and historical power snapshots
+  cultureVersion: number;
+  religions: Religion[]; languages: Language[]; works: Work[];
+  wonders: Wonder[]; thoughtSchools: ThoughtSchool[];
+  researchProjects: ResearchProject[]; ideas: Idea[];
+  pendingArchive: ArchiveEntry[];
+  branchId: string; // history branch (snapshot restore forks a new one)
+  powerHistory: { year: number; rle: string }[]; // territory RLE per decade
 }
 
 // ---------- RNG ----------
@@ -499,9 +567,13 @@ export function relationOf(s: WorldState, a: number, b: number): number {
   return s.relations[relKey(a, b)] ?? 0;
 }
 
-function addEvent(s: WorldState, kind: string, title: string, body: string, civId: number | null = null) {
+function addEvent(s: WorldState, kind: string, title: string, body: string,
+  civId: number | null = null, ids: ArchiveIds = {}) {
   s.events.push({ id: s.nextId++, year: s.year, kind, title, body, civId });
   if (s.events.length > 430) s.events.splice(0, s.events.length - 430);
+  // every event also enters the permanent archive (flushed to the DB by
+  // the action layer) so trimming the in-state list loses no history
+  pushArchive(s, kind, title, body, { civId, ...ids });
 }
 
 export function createWorld(name: string, seed: string, population: number, civCount: number): WorldState {
@@ -520,6 +592,9 @@ export function createWorld(name: string, seed: string, population: number, civC
     worldVersion: 0, diplomacy: [], caravans: [], routes: [], conflicts: [],
     hazards: [], cultures: [], reports: [], territoryMap: [], rainfall: 0,
     stateVersion: 0, states: [], stateRelations: [], federations: [], chronicle: [],
+    cultureVersion: 0, religions: [], languages: [], works: [], wonders: [],
+    thoughtSchools: [], researchProjects: [], ideas: [],
+    pendingArchive: [], branchId: "main", powerHistory: [],
   };
   // hidden ruins of a lost precursor civilization
   for (let i = 0; i < 5; i++) {
@@ -897,12 +972,28 @@ export function ensureAutoFields(s: WorldState): void {
   if (s.lastAutoLabel === undefined) s.lastAutoLabel = null;
 }
 
+/** Callbacks the culture/academia/heritage modules use to reach core
+ *  engine helpers without importing sim values (no module cycle). */
+function cultureCtx(): SimCtx {
+  return {
+    addEvent, addChronicle,
+    members: tribeMembers, popOf: tribePopOf,
+    aliveTribes, tribeById, hasAdv, hasTech,
+    nationOf: stateOfTribe,
+    addDeed, addMem, log: residentLog,
+    advDefs: ADV_TECH_DEFS, advName: advTechName,
+    eraName: (idx) => ERAS[clamp(idx, 0, ERAS.length - 1)] as string,
+  };
+}
+
 export function ensureResidentLayer(s: WorldState, r?: Rng): boolean {
   ensureAutoFields(s);
   if (Array.isArray(s.residents) && s.residents.length > 0 && Array.isArray(s.tribes)) {
     const changed = ensureSocialLayer(s, r);
     const worldChanged = ensureWorldLayer(s, r);
-    return ensureStateLayer(s, r) || worldChanged || changed;
+    const stateChanged = ensureStateLayer(s, r);
+    const cultureChanged = ensureCultureLayer(s, cultureCtx(), r);
+    return stateChanged || cultureChanged || worldChanged || changed;
   }
   const rng = r ?? new Rng(s.rng);
   s.residents = []; s.tribes = []; s.nodes = []; s.deadResidents = s.deadResidents ?? [];
@@ -945,6 +1036,7 @@ export function ensureResidentLayer(s: WorldState, r?: Rng): boolean {
   ensureSocialLayer(s, rng);
   ensureWorldLayer(s, rng);
   ensureStateLayer(s, rng);
+  ensureCultureLayer(s, cultureCtx(), rng);
   if (!r) s.rng = rng.s;
   return true;
 }
@@ -978,6 +1070,23 @@ function aggregateCiv(s: WorldState, civ: Civ) {
   const avgCohesion = tribes.reduce((a, t) => a + (t.culture?.cohesion ?? 50), 0) / tribes.length;
   civ.stability = clamp(avgMorale * 0.82 + (100 - avgHunger) * 0.28 - avgUnrest * 0.22 + avgCohesion * 0.08, 3, 97);
   civ.culture += avgCohesion * 0.0016;
+  civ.languageId = main.languageId ?? civ.languageId ?? null;
+  {
+    let bestRel: number | null = null, bestShare = 0;
+    for (const t of tribes) {
+      for (const [k, v] of Object.entries(t.religionShares ?? {})) {
+        const weighted = v * tribePopOf(tribeMembers(s, t.id));
+        if (weighted > bestShare) { bestShare = weighted; bestRel = Number(k); }
+      }
+    }
+    if (bestRel != null) {
+      civ.religionId = bestRel;
+      const rel = (s.religions ?? []).find((x) => x.id === bestRel);
+      if (rel) civ.religion = rel.name;
+    }
+    const lang = (s.languages ?? []).find((l) => l.id === civ.languageId);
+    if (lang) civ.language = lang.name;
+  }
   const mainState = (s.states ?? []).find((n) => n.alive && n.id === main.stateId);
   if (mainState) civ.government = POLITY_LABELS[mainState.polity];
   else if (main.gov) civ.government = GOV_LABELS[main.gov];
@@ -1023,7 +1132,15 @@ function killResident(s: WorldState, p: Resident, cause: string) {
   s.residents = s.residents.filter((q) => q.id !== p.id);
   if (p.age >= 16 && (p.techs.length >= 3 || p.children >= 3 || (p.fame ?? 0) >= 26)) {
     s.deadResidents.push(p);
-    if (s.deadResidents.length > 80) s.deadResidents.splice(0, s.deadResidents.length - 80);
+    if (s.deadResidents.length > 80) {
+      for (const old of s.deadResidents.splice(0, s.deadResidents.length - 80)) {
+        pushArchive(s, "人物", `${old.name}档案`,
+          `${old.house}${old.name}（${old.bornYear}–${old.diedYear ?? "?"}年，${JOB_LABELS[old.job]}）的人生档案转入永久历史库。${(old.deeds ?? []).join("；")}`,
+          { civId: old.civId, tribeId: old.tribeId, residentId: old.id,
+            entityKind: "resident", entityId: old.id,
+            payload: JSON.stringify(old) });
+      }
+    }
   }
 }
 
@@ -1142,7 +1259,8 @@ function gainPractice(s: WorldState, tribe: Tribe, p: Resident, action: ActionKi
     if (!slot) continue;
     const def = ADV_TECH_DEFS.find((t) => t.id === techId);
     if (!def || !advPrereqMet(tribe, def)) continue;
-    const schoolBonus = 1 + (tribe.urban?.buildings.school ?? 0) * 0.22;
+    const schoolBonus = 1 + (tribe.urban?.buildings.school ?? 0) * 0.22 +
+      (tribe.edu?.academia ?? 0) / 240 + (p.literacy ?? 0) / 320;
     slot.xp += amount * need * 0.34 * (0.4 + p.skills[skill] / 110) *
       (hasAdv(tribe, techId) ? 0.2 : 1) * schoolBonus;
   }
@@ -1172,6 +1290,7 @@ function checkTechDiscovery(s: WorldState, tribe: Tribe, members: Resident[]) {
       discoverer.fame = clamp((discoverer.fame ?? 0) + 14 * (1 - (discoverer.fame ?? 0) / 135), 0, 100);
       addDeed(discoverer, `${s.year}年发明${def.name}`);
       addMem(discoverer, `${s.year}年摸索出${def.name}，族人开始向我请教`);
+      discoverer.notable = true;
       const inventions = (discoverer.deeds ?? []).filter((d) => d.includes("发明")).length;
       if (inventions >= 2 && !discoverer.title) discoverer.title = "发明家";
       // a life-changing technique reshapes the tribe's calendar
@@ -1247,7 +1366,8 @@ function chooseProject(tribe: Tribe, pop: number): { kind: string; needed: numbe
  *  even with full granaries. */
 function freeAgentSlot(s: WorldState, tribe: Tribe): boolean {
   const elders = s.residents
-    .filter((q) => q.tribeId === tribe.id && q.age >= 62 && q.id !== tribe.leaderId)
+    .filter((q) => q.tribeId === tribe.id && q.age >= 62 && q.id !== tribe.leaderId &&
+      !q.notable && (q.fame ?? 0) < 30)
     .sort((a, b) => b.age - a.age);
   const keep = elders[0], drop = elders[1];
   if (!keep || !drop) return false;
@@ -1539,7 +1659,11 @@ function tickTribeSeason(s: WorldState, r: Rng, tribe: Tribe) {
         const harvest = Math.max(0, Math.min(plots * 41, 12 * eff * r.range(0.8, 1.25)) *
           (0.7 + s.climate * 0.18) * (tribe.envFx?.farmMul ?? 1) *
           (hasAdv(tribe, "irrigation") ? 1.3 : 1) * (hasAdv(tribe, "iron") ? 1.14 : 1) *
-          (hasAdv(tribe, "astronomy") ? 1.08 : 1));
+          (hasAdv(tribe, "astronomy") ? 1.08 : 1) *
+          (hasAdv(tribe, "cropRotation") ? 1.22 : 1) *
+          (hasAdv(tribe, "watermill") ? 1.1 : 1) *
+          (hasAdv(tribe, "windmill") ? 1.07 : 1) *
+          (1 + (tribe.irrigationBonus ?? 0)));
         const fShare = privateShare(tribe, p, skill);
         deposit(tribe, pop, "food", harvest * (1 - fShare));
         if (p.stash) p.stash.food = r1(p.stash.food + harvest * fShare);
@@ -1729,7 +1853,8 @@ function tickTribeSeason(s: WorldState, r: Rng, tribe: Tribe) {
   // ---- spoilage, fuel, consumption & allocation ----
   const spoil = clamp(0.07 - (hasTech(tribe, "storage") ? 0.032 : 0) -
     tribe.buildings.storage * 0.008 - (hasTech(tribe, "pottery") ? 0.02 : 0) -
-    (winter ? 0.025 : 0), 0.008, 0.12);
+    (hasAdv(tribe, "sanitation") ? 0.014 : 0) -
+    (winter ? 0.025 : 0), 0.006, 0.12);
   tribe.store.food *= 1 - spoil;
   tribe.store.water *= 0.94;
   if (winter && tribe.buildings.campfire) {
@@ -2149,12 +2274,19 @@ const JOB_ACTIONS: Record<JobKind, ActionKind[]> = {
   child: ["learn", "social"], none: ["social", "gather"],
   merchant: ["trade", "social", "explore"],
   official: ["social", "teach"], scholar: ["research", "teach"],
+  teacher: ["teach", "social"], physician: ["care", "research"],
+  astronomer: ["research", "explore"], mathematician: ["research", "teach"],
+  philosopher: ["research", "social"], priest: ["social", "teach"],
+  artist: ["craft", "social"], scribe: ["teach", "research"],
 };
 const JOB_SKILL: Record<JobKind, SkillKind> = {
   hunter: "hunt", gatherer: "gather", fisher: "fish", farmer: "farm",
   artisan: "craft", builder: "build", healer: "social", explorer: "explore",
   herder: "hunt", elder: "social", leader: "social", child: "social", none: "gather",
   merchant: "social", official: "social", scholar: "craft",
+  teacher: "social", physician: "social", astronomer: "explore",
+  mathematician: "craft", philosopher: "social", priest: "social",
+  artist: "craft", scribe: "social",
 };
 const PERS_KEYS: PersKey[] = ["brave", "diligent", "greedy", "wise", "loyal", "curious", "ambitious"];
 const MAX_BONDS = 10;
@@ -2343,7 +2475,15 @@ function assignJobs(s: WorldState, r: Rng, tribe: Tribe, members: Resident[],
   if (tribe.buildings.pens > 0 || hasTech(tribe, "domestication")) available.push("herder");
   if (pop >= 55) available.push("healer");
   if ((tribe.market ?? 0) > 6 || tribe.fair) available.push("merchant");
-  if ((tribe.urban?.buildings.school ?? 0) > 0) available.push("scholar");
+  if ((tribe.urban?.buildings.school ?? 0) > 0) available.push("scholar", "teacher");
+  if ((tribe.urban?.buildings.hospital ?? 0) > 0 || hasAdv(tribe, "medicine")) available.push("physician");
+  if (hasAdv(tribe, "astronomy") || (tribe.urban?.buildings.observatory ?? 0) > 0) available.push("astronomer");
+  if (hasAdv(tribe, "math") || ((tribe.edu?.literacy ?? 0) > 20 && (tribe.urban?.buildings.school ?? 0) > 0)) available.push("mathematician");
+  if (hasAdv(tribe, "philosophy") || (tribe.edu?.academia ?? 0) > 30) available.push("philosopher");
+  if ((tribe.urban?.buildings.temple ?? 0) > 0 ||
+      Object.values(tribe.religionShares ?? {}).some((v) => v > 0.4)) available.push("priest");
+  if (pop > 240 && (tribe.culture?.cohesion ?? 50) > 46) available.push("artist");
+  if (hasAdv(tribe, "writing")) available.push("scribe");
   const needBonus = (job: JobKind): number => {
     const foodNeed = clamp(1 - needs.foodRatio, 0, 1) * 34;
     switch (job) {
@@ -2371,6 +2511,14 @@ function assignJobs(s: WorldState, r: Rng, tribe: Tribe, members: Resident[],
       case "merchant": return (pers.greedy ?? 50) * 0.34 + (pers.curious ?? 50) * 0.3 +
         (pers.brave ?? 50) * 0.18;
       case "scholar": return (pers.wise ?? 50) * 0.44 + (pers.curious ?? 50) * 0.3;
+      case "teacher": return (pers.loyal ?? 50) * 0.3 + (pers.wise ?? 50) * 0.34;
+      case "physician": return (pers.wise ?? 50) * 0.36 + (pers.loyal ?? 50) * 0.24;
+      case "astronomer": return (pers.curious ?? 50) * 0.44 + (pers.wise ?? 50) * 0.3;
+      case "mathematician": return (pers.wise ?? 50) * 0.5 + (pers.diligent ?? 50) * 0.16;
+      case "philosopher": return (pers.wise ?? 50) * 0.42 + (pers.curious ?? 50) * 0.34;
+      case "priest": return (pers.loyal ?? 50) * 0.42 + (pers.wise ?? 50) * 0.2;
+      case "artist": return (pers.curious ?? 50) * 0.4 + (pers.ambitious ?? 50) * 0.16;
+      case "scribe": return (pers.diligent ?? 50) * 0.34 + (pers.wise ?? 50) * 0.28;
       case "official": return (pers.loyal ?? 50) * 0.3 + (pers.wise ?? 50) * 0.3;
       default: return 0;
     }
@@ -2390,6 +2538,15 @@ function assignJobs(s: WorldState, r: Rng, tribe: Tribe, members: Resident[],
     healer: (needs.sickCount > 3 ? 0.08 : 0.045) +
       (tribe.urban?.buildings.hospital ?? 0) * 0.03,
     scholar: 0.02 + (tribe.urban?.buildings.school ?? 0) * 0.03,
+    teacher: 0.015 + (tribe.urban?.buildings.school ?? 0) * 0.028 +
+      (tribe.urban?.buildings.academy ?? 0) * 0.02,
+    physician: 0.012 + (tribe.urban?.buildings.hospital ?? 0) * 0.02,
+    astronomer: 0.008 + (tribe.urban?.buildings.observatory ?? 0) * 0.02,
+    mathematician: 0.01 + (tribe.edu?.academia ?? 0) / 2600,
+    philosopher: 0.008 + (tribe.edu?.academia ?? 0) / 3000,
+    priest: 0.014 + (tribe.urban?.buildings.temple ?? 0) * 0.022,
+    artist: 0.012 + (tribe.urban?.tier ?? 0) * 0.006,
+    scribe: 0.012 + (tribe.edu?.literacy ?? 0) / 2400,
   };
   const workers = members.filter((p) => p.age >= 13 && p.id !== tribe.leaderId &&
     p.job !== "official" &&
@@ -2620,7 +2777,18 @@ function onResidentDeath(s: WorldState, p: Resident, cause: string) {
           stateName: nation?.name,
           achievements: [...(p.deeds ?? [])],
         });
-        if (s.figures.length > 120) s.figures.splice(0, s.figures.length - 120);
+        pushArchive(s, "人物", `${p.name}逝世`,
+          `${p.house}${p.name}（${p.bornYear}–${s.year}年，${p.title}）${cause}。事迹：${(p.deeds ?? []).join("；") || "无"}。`,
+          { civId: p.civId, tribeId: tribe.id, residentId: p.id,
+            entityKind: "figure", entityId: p.id });
+        if (s.figures.length > 120) {
+          for (const old of s.figures.splice(0, s.figures.length - 120)) {
+            pushArchive(s, "人物", `${old.name}历史档案`,
+              `${old.house}${old.name}（${old.bornYear}–${old.diedYear ?? "?"}年，${old.title}）的档案转入永久历史库，后世评价${Math.round(old.evaluation ?? 50)}。`,
+              { civId: old.civId, residentId: old.id, entityKind: "figure",
+                entityId: old.id, payload: JSON.stringify(old) });
+          }
+        }
       }
       if (tribe.culture) tribe.culture.cohesion = clamp(tribe.culture.cohesion + 1.5, 5, 100);
     }
@@ -3214,6 +3382,10 @@ function tickYearBody(s: WorldState, r: Rng) {
   const alive = s.civs.filter((c) => c.alive);
 
   tickStateYear(s, r); // states, economy, law, diplomacy, era judgement
+  tickCultureYear(s, r, cultureCtx()); // religions, languages, ideologies
+  tickAcademiaYear(s, r, cultureCtx()); // education, research, works
+  tickHeritageYear(s, r, cultureCtx()); // wonders, ruins, archaeology
+  if (s.year % 10 === 0) recordPowerHistory(s);
   for (const civ of alive) {
     // population / food / wealth / stability / military are aggregates of the
     // resident layer (computed each season); nothing grows here by itself.
@@ -3359,6 +3531,12 @@ function tickYearBody(s: WorldState, r: Rng) {
   const dead = s.people.filter((p) => !p.alive);
   if (dead.length > 160) {
     const keep = new Set(dead.slice(-160).map((p) => p.id));
+    for (const p of dead.filter((x) => !keep.has(x.id))) {
+      pushArchive(s, "人物", `${p.name}档案`,
+        `${p.name}（${p.bornYear}–${p.diedYear ?? "?"}年，${p.role}）的档案转入永久历史库。${p.achievements.join("；")}`,
+        { civId: p.civId, residentId: p.id, entityKind: "person",
+          entityId: p.id, payload: JSON.stringify(p) });
+    }
     s.people = s.people.filter((p) => p.alive || keep.has(p.id));
   }
 
@@ -3603,8 +3781,14 @@ export function godAction(
   aggregateAll(s);
   s.rng = r.s;
   s.godLog.push({ year: s.year, text });
-  if (s.godLog.length > 300) s.godLog.splice(0, s.godLog.length - 300);
+  if (s.godLog.length > 300) {
+    for (const entry of s.godLog.splice(0, s.godLog.length - 300)) {
+      pushArchive(s, "神明", "造物主干预记录", entry.text,
+        { civId: civ?.id ?? null });
+    }
+  }
   s.creatorMyth = Math.min(100, s.creatorMyth + 1.5);
+  if (civ) godReligionShock(s, cultureCtx(), civ.id, kind);
   return text;
 }
 
@@ -3702,7 +3886,9 @@ function tribeStrength(s: WorldState, tribe: Tribe): number {
   return base * (0.65 + tribe.tools / 130) * (0.7 + tribe.morale / 160) *
     (hasTech(tribe, "stoneTools") ? 1.12 : 1) *
     (1 + (tribe.urban?.buildings.wall ?? 0) * 0.14) *
-    (hasAdv(tribe, "iron") ? 1.22 : hasAdv(tribe, "bronze") ? 1.13 : 1);
+    (hasAdv(tribe, "iron") ? 1.22 : hasAdv(tribe, "bronze") ? 1.13 : 1) *
+    (hasAdv(tribe, "metallurgy") ? 1.1 : 1) *
+    (1 + (tribe.defenseBonus ?? 0) / 100);
 }
 function surplusOf(tribe: Tribe, pop: number, kind: ResourceKind): number {
   return tribe.store[kind] - TARGET_PER_POP[kind] * pop;
@@ -4114,6 +4300,12 @@ function moveCaravans(s: WorldState, r: Rng) {
 /** Techniques travel with people: trade, marriage and migration all carry
  *  practice experience toward the tribe that lacks it. */
 function exchangeKnowledge(s: WorldState, r: Rng, a: Tribe, b: Tribe, strength: number) {
+  // language difference throttles knowledge flow; shared script eases it
+  const langDist = languageDistance(s, a.languageId, b.languageId);
+  const scriptBonus = 1 + Math.min(
+    (s.languages ?? []).find((l) => l.id === a.languageId)?.scriptStage ?? 0,
+    (s.languages ?? []).find((l) => l.id === b.languageId)?.scriptStage ?? 0) * 0.09;
+  strength = strength * (1 - langDist * 0.46) * scriptBonus;
   for (const def of TECH_DEFS) {
     const sa = a.techs[def.id], sb = b.techs[def.id];
     if (!sa || !sb) continue;
@@ -4916,6 +5108,34 @@ function tickWorldSeason(s: WorldState, r: Rng) {
   aggregateAll(s);
 }
 
+/** Historical power snapshot: territory owners run-length encoded once a
+ *  decade, so the map can review past spheres of influence. Bounded at
+ *  160 snapshots (1600 years); older ones retire to the archive. */
+function recordPowerHistory(s: WorldState) {
+  if (!Array.isArray(s.powerHistory)) s.powerHistory = [];
+  const map = s.territoryMap ?? [];
+  if (!map.length) return;
+  if (s.powerHistory.some((h) => h.year === s.year)) return;
+  const runs: string[] = [];
+  let cur = map[0] ?? 0, count = 0;
+  for (const v of map) {
+    if (v === cur) count++;
+    else { runs.push(`${cur}:${count}`); cur = v; count = 1; }
+  }
+  runs.push(`${cur}:${count}`);
+  s.powerHistory.push({ year: s.year, rle: runs.join(",") });
+  if (s.powerHistory.length > 160) {
+    for (const old of s.powerHistory.splice(0, s.powerHistory.length - 160)) {
+      pushArchive(s, "历史", `${old.year}年势力范围`,
+        `${old.year}年的势力范围快照转入永久档案。`,
+        { payload: old.rle });
+    }
+  }
+  pushArchive(s, "历史", `${s.year}年世界概览`,
+    `${s.year}年：总人口${totalPop(s)}，存活文明${s.civs.filter((c) => c.alive).length}个，国家${(s.states ?? []).filter((n) => n.alive).length}个，宗教${(s.religions ?? []).filter((x) => x.alive).length}种，语言${(s.languages ?? []).filter((l) => l.speakers > 0).length}种，作品${(s.works ?? []).filter((w) => w.status !== "lost").length}件，奇观${(s.wonders ?? []).filter((w) => w.phase === "done").length}座。`,
+    {});
+}
+
 export function briefingFrom(s: WorldState, fromYear: number, label: string): string {
   const evs = s.events.filter((e) => e.year > fromYear);
   const highlights = evs.slice(-6).map((e) => `· ${e.year}年 ${e.title}`).join("\n");
@@ -4976,19 +5196,53 @@ export const ADV_TECH_DEFS: AdvTechDef[] = [
   { id: "iron", name: "冶铁术", domain: "craft", threshold: 6800, prereq: ["bronze"], weight: 11, desc: "铁器比青铜更硬更廉价，农具、兵器与工具迎来革命。" },
   { id: "coinage", name: "铸币术", domain: "craft", threshold: 3100, prereq: ["bronze"], weight: 6, desc: "统一形制的铸币让税收、工资与远距离贸易精确结算。" },
   { id: "lawcode", name: "成文法典", domain: "social", threshold: 4400, prereq: ["writing"], weight: 7, desc: "律法刻上石碑公之于众，司法从首领的裁量变成制度。" },
+  // ---- medieval transition (no modern tech / industrial revolution) ----
+  { id: "paper", name: "纸张制造", domain: "craft", threshold: 3600, prereq: ["writing"], weight: 7, desc: "植物纤维造纸取代昂贵兽皮，抄写与档案成本大降，识字率攀升。" },
+  { id: "math", name: "数学", domain: "craft", threshold: 4200, prereq: ["writing", "astronomy"], weight: 7, desc: "算术与代数让账目、历法与工程计算精确化。" },
+  { id: "geometry", name: "几何学", domain: "build", threshold: 4600, prereq: ["math", "masonry"], weight: 7, desc: "几何测量支撑大型建筑、土地丈量与奇观施工。" },
+  { id: "printing", name: "印刷术", domain: "craft", threshold: 6400, prereq: ["paper"], weight: 9, desc: "雕版与活字让著作批量复制，知识与思想加速传播。" },
+  { id: "mechEng", name: "机械工程", domain: "craft", threshold: 5200, prereq: ["wheel", "iron"], weight: 8, desc: "齿轮、杠杆与传动机构放大人力，作坊与工程提速。" },
+  { id: "watermill", name: "水力机械", domain: "build", threshold: 4400, prereq: ["wheel", "irrigation"], weight: 7, desc: "水车磨坊与水力锻锤日夜不停，粮食加工与冶炼增产。" },
+  { id: "windmill", name: "风力机械", domain: "build", threshold: 4800, prereq: ["wheel", "sailing"], weight: 6, desc: "风车在平原与海岸转动，弥补水力不足之地。" },
+  { id: "metallurgy", name: "冶金改良", domain: "craft", threshold: 5600, prereq: ["iron"], weight: 8, desc: "高炉与淬火工艺让钢铁更廉价坚韧，工具武器升级。" },
+  { id: "shipbuilding", name: "造船技术", domain: "build", threshold: 5000, prereq: ["sailing", "masonry"], weight: 7, desc: "龙骨与多桅帆船能远航载重，海贸规模扩大。" },
+  { id: "cartography", name: "航海制图", domain: "explore", threshold: 4700, prereq: ["sailing", "astronomy"], weight: 7, desc: "海图与罗盘让远航可重复，商路与探索更安全。" },
+  { id: "sanitation", name: "城市卫生", domain: "build", threshold: 4500, prereq: ["masonry", "medicine"], weight: 7, desc: "排水、净水与垃圾处理降低城市疾病与食物腐损。" },
+  { id: "medicalTheory", name: "医学理论", domain: "social", threshold: 5400, prereq: ["medicine", "philosophy"], weight: 7, desc: "体液与病因理论系统化，医师培养与疗效提升。" },
+  { id: "cropRotation", name: "农业轮作", domain: "farm", threshold: 4300, prereq: ["irrigation", "astronomy"], weight: 7, desc: "休耕与豆科轮作恢复地力，粮食产量显著提升。" },
+  { id: "finance", name: "金融与信用", domain: "social", threshold: 5600, prereq: ["coinage", "math"], weight: 8, desc: "票据、借贷与合伙让资本跨越距离，财政与商贸扩张。" },
+  { id: "archEng", name: "建筑工程", domain: "build", threshold: 5800, prereq: ["geometry", "masonry"], weight: 8, desc: "拱券、穹顶与施工组织让大型建筑与奇观成为可能。" },
+];
+export const MEDIEVAL_TECH_IDS = [
+  "paper", "math", "geometry", "printing", "mechEng", "watermill",
+  "windmill", "metallurgy", "shipbuilding", "cartography", "sanitation",
+  "medicalTheory", "cropRotation", "finance", "archEng",
 ];
 export const advTechName = (id: string) =>
   ADV_TECH_DEFS.find((t) => t.id === id)?.name ?? techName(id);
 
 const ACTION_ADV_TECH: Partial<Record<ActionKind, string[]>> = {
-  craft: ["bronze", "iron", "coinage"], ore: ["bronze", "iron"],
-  stone: ["masonry"], build: ["masonry", "wheel"],
-  farm: ["irrigation", "astronomy"], teach: ["writing", "philosophy", "lawcode"],
-  social: ["writing", "lawcode", "philosophy"],
-  research: ["bronze", "iron", "writing", "astronomy", "philosophy", "medicine"],
-  explore: ["sailing", "astronomy"], care: ["medicine"], fish: ["sailing"],
-  trade: ["coinage", "wheel", "sailing"], wood: ["wheel", "sailing"],
+  craft: ["bronze", "iron", "coinage", "paper", "printing", "mechEng",
+    "metallurgy", "shipbuilding"],
+  ore: ["bronze", "iron", "metallurgy"],
+  stone: ["masonry", "archEng"],
+  build: ["masonry", "wheel", "geometry", "watermill", "windmill",
+    "sanitation", "archEng", "shipbuilding"],
+  farm: ["irrigation", "astronomy", "cropRotation", "watermill", "windmill"],
+  teach: ["writing", "philosophy", "lawcode", "paper", "math", "printing",
+    "finance"],
+  social: ["writing", "lawcode", "philosophy", "finance"],
+  research: ["bronze", "iron", "writing", "astronomy", "philosophy",
+    "medicine", "paper", "math", "geometry", "printing", "mechEng",
+    "medicalTheory", "finance", "archEng", "cartography"],
+  explore: ["sailing", "astronomy", "cartography", "shipbuilding"],
+  care: ["medicine", "medicalTheory", "sanitation"],
+  fish: ["sailing", "shipbuilding"],
+  trade: ["coinage", "wheel", "sailing", "finance", "cartography",
+    "shipbuilding"],
+  wood: ["wheel", "sailing", "paper", "shipbuilding", "windmill"],
   gather: ["medicine"], herd: ["wheel"],
+  water: ["watermill", "sanitation"],
 };
 
 export function hasAdv(tribe: Tribe, id: string, min = 22): boolean {
@@ -4999,16 +5253,29 @@ function advPrereqMet(tribe: Tribe, def: AdvTechDef): boolean {
     ADV_TECH_DEFS.some((d) => d.id === pre) ? hasAdv(tribe, pre, 18) : hasTech(tribe, pre, 18));
 }
 function advMasteryScore(tribe: Tribe): number {
-  return ADV_TECH_DEFS.reduce((a, d) => a + (tribe.advTechs?.[d.id]?.m ?? 0), 0) /
-    Math.max(ADV_TECH_DEFS.length, 1);
+  // core twelve carry the classical judgement; medieval techs add on top
+  // instead of diluting the average (no era regression from the new tree)
+  const core = ADV_TECH_DEFS.filter((d) => !MEDIEVAL_TECH_IDS.includes(d.id));
+  const med = ADV_TECH_DEFS.filter((d) => MEDIEVAL_TECH_IDS.includes(d.id));
+  const coreAvg = core.reduce((a, d) => a + (tribe.advTechs?.[d.id]?.m ?? 0), 0) /
+    Math.max(core.length, 1);
+  const medAvg = med.reduce((a, d) => a + (tribe.advTechs?.[d.id]?.m ?? 0), 0) /
+    Math.max(med.length, 1);
+  return clamp(coreAvg * 0.82 + medAvg * 0.42, 0, 100);
+}
+export function medievalTechCount(tribe: Tribe): number {
+  return MEDIEVAL_TECH_IDS.filter((id) => hasAdv(tribe, id)).length;
 }
 
 export type BuildingKind = "housing" | "granary" | "workshop" | "market" | "road"
-  | "wall" | "school" | "hospital" | "port" | "admin" | "temple";
+  | "wall" | "school" | "hospital" | "port" | "admin" | "temple"
+  | "academy" | "library" | "institute" | "observatory";
 export const BUILDING_LABELS: Record<BuildingKind, string> = {
   housing: "住宅区", granary: "粮仓", workshop: "作坊", market: "市场",
   road: "道路", wall: "城墙", school: "学校", hospital: "医馆",
   port: "港口", admin: "官署", temple: "神庙",
+  academy: "学院", library: "图书馆", institute: "研究院",
+  observatory: "天文台",
 };
 interface BuildingDef {
   cost: Partial<Store>; labor: number; prereq: string[]; minTier: number;
@@ -5026,6 +5293,10 @@ const BUILDING_DEFS: Record<BuildingKind, BuildingDef> = {
   port: { cost: { wood: 62, stone: 20 }, labor: 342, prereq: ["fishing"], minTier: 1, desc: "码头与船坞，海路贸易的门户" },
   admin: { cost: { wood: 52, stone: 38 }, labor: 361, prereq: [], minTier: 2, desc: "官员办公、档案与税收的中枢" },
   temple: { cost: { stone: 62, wood: 26 }, labor: 399, prereq: ["fire"], minTier: 2, desc: "祭祀与庆典的中心，凝聚人心" },
+  academy: { cost: { wood: 72, stone: 44, hide: 14 }, labor: 430, prereq: ["writing"], minTier: 2, desc: "高等学府，教师与学者在此授业研究" },
+  library: { cost: { wood: 58, stone: 36, hide: 30 }, labor: 380, prereq: ["writing"], minTier: 2, desc: "收藏抄本与档案，知识得以跨代保存" },
+  institute: { cost: { wood: 66, stone: 52, ore: 12 }, labor: 470, prereq: ["philosophy"], minTier: 3, desc: "研究院汇聚学者，系统研究与实验的场所" },
+  observatory: { cost: { stone: 78, wood: 34, ore: 10 }, labor: 420, prereq: ["astronomy"], minTier: 2, desc: "天文台观测星辰，校准历法与航海" },
 };
 
 export interface UrbanProject {
@@ -5078,6 +5349,11 @@ export interface Nation {
   vassalOf: number | null; federationId: number | null;
   crisisYears: number; declineYears: number;
   history: string[]; rulers: RulerRecord[]; foundingNote: string;
+  // culture layer: official faith/language, ideology, education funding
+  officialReligionId?: number | null; religiousPolicy?: string;
+  officialLanguageId?: number | null;
+  ideaShares?: Record<string, number>; ideaStance?: string; ideaRoute?: string;
+  educationFund?: number; heritageDone?: boolean;
 }
 export interface StateRelation {
   a: number; b: number; score: number; trust: number; grievance: number;
@@ -5102,6 +5378,7 @@ function addChronicle(s: WorldState, kind: string, text: string) {
   if (!Array.isArray(s.chronicle)) s.chronicle = [];
   s.chronicle.push({ id: s.nextId++, year: s.year, kind, text });
   if (s.chronicle.length > 240) s.chronicle.splice(0, s.chronicle.length - 240);
+  pushArchive(s, kind, text, text, {});
 }
 function nationHistory(n: Nation, text: string) {
   n.history.push(text);
@@ -5397,6 +5674,7 @@ function buildingCap(tribe: Tribe, kind: BuildingKind, pop: number): number {
     case "road": return 1 + tier;
     case "market": case "workshop": case "granary": return 1 + Math.floor(tier / 3) + (pop > 470 ? 1 : 0);
     case "school": case "hospital": return 1 + (tier >= 3 ? 1 : 0);
+    case "academy": case "library": return 1 + (tier >= 4 ? 1 : 0);
     default: return 1;
   }
 }
@@ -5417,6 +5695,10 @@ function chooseUrbanProject(s: WorldState, tribe: Tribe, pop: number): BuildingK
     ["admin", nation ? (isCapital ? 92 : 62) : 6],
     ["temple", (tribe.culture?.cohesion ?? 50) > 52 && pop > 290 ? 40 : 8],
     ["port", coastalTribe(s, tribe) && (tribe.market ?? 0) > 24 ? 60 : 0],
+    ["academy", (tribe.edu?.academia ?? 0) > 24 || (u.buildings.school ?? 0) > 0 && pop > 420 ? 54 + (tribe.edu?.academia ?? 0) * 0.3 : 10],
+    ["library", (tribe.edu?.literacy ?? 0) > 18 ? 50 + (tribe.edu?.literacy ?? 0) * 0.32 : 8],
+    ["institute", (tribe.edu?.academia ?? 0) > 38 && nation ? 56 + (tribe.edu?.academia ?? 0) * 0.3 : 6],
+    ["observatory", hasAdv(tribe, "astronomy") && (tribe.edu?.academia ?? 0) > 20 ? 52 : 6],
   ];
   let best: BuildingKind | null = null, bestScore = 41;
   for (const [kind, score] of needs) {
@@ -5500,7 +5782,10 @@ function tickUrbanSeason(s: WorldState, r: Rng, tribe: Tribe) {
   }
   // build phase: builder labour, administration and tools decide the pace
   const pace = Math.max(1.0, builders * 1.45) *
-    (1 + (u.buildings.admin ?? 0) * 0.12 + tribe.tools / 320) *
+    (1 + (u.buildings.admin ?? 0) * 0.12 + tribe.tools / 320 +
+      (hasAdv(tribe, "archEng") ? 0.3 : 0) +
+      (hasAdv(tribe, "geometry") ? 0.16 : 0) +
+      (hasAdv(tribe, "mechEng") ? 0.14 : 0)) *
     (tribe.envFx?.hazard ? 0.55 : 1);
   proj.progress += pace;
   if (proj.progress >= proj.needed) {
@@ -6051,7 +6336,7 @@ function tickEconomy(s: WorldState, r: Rng, n: Nation) {
   const storeValue = tribes.reduce((a, t) =>
     a + STORE_KINDS.reduce((x, k) => x + t.store[k] * BASE_PRICE[k], 0), 0);
   const labour = tribes.reduce((a, t) =>
-    Object.values(t.labor).reduce((x, v) => x + (v ?? 0), 0), 0);
+    a + Object.values(t.labor).reduce((x, v) => x + (v ?? 0), 0), 0);
   n.output = Math.round(labour * (0.7 + marketAvg / 160) + tradeTrips * 1.4);
   const prevValue = n.prevStoreValue || storeValue;
   n.outputTrend = clamp((storeValue - prevValue) / Math.max(prevValue, 1) * 100, -42, 42);
@@ -6194,7 +6479,7 @@ function tickNationPolitics(s: WorldState, r: Rng, n: Nation) {
   const satisfactionTarget = clamp(
     avgMorale * 0.42 + (100 - avgHunger) * 0.2 + services * 0.45 + order * 0.15 -
     n.taxRate * 118 - Math.max(0, n.inflation) * 0.85 +
-    clamp(n.outputTrend, -18, 18) * 0.32 +
+    clamp(n.outputTrend, -18, 18) * 0.32 + clamp(incomePerHead, 0, 6) * 0.55 +
     ((ruler?.pers?.loyal ?? 50) - 50) * 0.07 -
     Math.max(0, (ruler?.pers?.greedy ?? 50) - 66) * 0.22 +
     (n.treasury < -60 ? -7 : 0), 2, 97);
@@ -6613,9 +6898,15 @@ function judgeEras(s: WorldState, r: Rng, silent = false) {
       has("writing") && !!nation &&
         tribes.some((t) => (t.urban?.tier ?? 0) >= 3 ||
           (t.urban?.buildings.admin ?? 0) >= 1),
+      // medieval: classical foundations + a real medieval tech base +
+      // literate institutions (paper/printing/math/mechanics…)
+      !!nation && tribes.some((t) => medievalTechCount(t) >= 4) &&
+        tribes.some((t) => (t.edu?.literacy ?? 0) > 22 ||
+          (t.urban?.buildings.academy ?? 0) > 0 ||
+          (t.urban?.buildings.library ?? 0) > 0),
     ];
     let target = 0;
-    for (let i = 1; i <= 4; i++) {
+    for (let i = 1; i <= 5; i++) {
       if (score >= (ERA_SCORE[i] as number) && gates[i]) target = i;
     }
     const current = civ.eraIdx ?? 0;
@@ -6702,8 +6993,15 @@ function tickFigures(s: WorldState, r: Rng) {
     }
   }
   if ((s.figures ?? []).length > 140) {
-    s.figures = [...s.figures].sort((a, b) =>
-      (b.evaluation ?? 0) - (a.evaluation ?? 0)).slice(0, 140);
+    const sorted = [...s.figures].sort((a, b) =>
+      (b.evaluation ?? 0) - (a.evaluation ?? 0));
+    for (const old of sorted.slice(140)) {
+      pushArchive(s, "人物", `${old.name}历史档案`,
+        `${old.house}${old.name}（${old.bornYear}–${old.diedYear ?? "?"}年，${old.title}）的档案转入永久历史库。`,
+        { civId: old.civId, residentId: old.id, entityKind: "figure",
+          entityId: old.id, payload: JSON.stringify(old) });
+    }
+    s.figures = sorted.slice(0, 140);
   }
 }
 
