@@ -160,7 +160,7 @@ export function App() {
               ? <>自动演化 <b className="text-[var(--teal)]">进行中</b>
                   {state.lastAutoAt
                     ? ` · 上次${new Date(state.lastAutoAt).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}推进${state.lastAutoSeasons < 4 ? `${state.lastAutoSeasons}季` : `${(state.lastAutoSeasons / 4).toFixed(state.lastAutoSeasons % 4 ? 1 : 0)}年`}`
-                    : " · 每小时约1年"}</>
+                    : " · 每10分钟约1年"}</>
               : <>自动演化 <b className="text-red-300">已暂停</b></>}</span>
           </div>
           <div className="ml-auto flex items-center gap-1.5">
@@ -1480,7 +1480,7 @@ function WorldPanel({ data, state, onNew, onSwitch, onDeleteWorld, onSnapshot, o
         <label className="mt-3 flex items-center justify-between gap-3 rounded-2xl border border-[var(--border)] p-3 text-sm">
           <span>离线 / 后台自动演化
             <span className="block text-xs text-[var(--dim)]">
-              每小时后台推进约1年（每15分钟1季）；重新打开时按离开时长补算并生成简报。暂停期间不累积。
+              每10分钟后台推进约1年（每2.5分钟1季）；重新打开时按离开时长补算并生成简报，单次最多补算60年。暂停期间不累积。
             </span>
             <span className="mt-1 block text-xs">
               {state.offlineEnabled

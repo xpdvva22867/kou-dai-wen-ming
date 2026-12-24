@@ -6,13 +6,13 @@ import {
   godAction, totalPop, type GodKind, type WorldState,
 } from "./sim";
 
-// Auto-evolution rate: one game season per 15 real minutes (1 year/hour,
-// 24 years/day). The hourly background job, the legacy daily job and the
-// reopen catch-up all advance from the same `lastAdvancedAt` watermark in
+// Auto-evolution rate: one game season per 2.5 real minutes (1 year per
+// 10 minutes, 144 years/day). The 10-minute background job, the legacy
+// daily job and the reopen catch-up all advance from the same `lastAdvancedAt` watermark in
 // the world state, so each stretch of real time is simulated exactly once.
 // A single catch-up is capped at 60 years so a long absence stays readable
 // (and bounded in compute); the watermark then jumps to now.
-const AUTO_SEASON_MS = 15 * 60 * 1000;
+const AUTO_SEASON_MS = 2.5 * 60 * 1000; // 1 year per 10 real minutes
 const AUTO_MAX_SEASONS = 240; // 60 years
 
 function fmtSeasons(seasons: number): string {
@@ -40,7 +40,7 @@ export function autoAdvance(state: WorldState, now: number, label: string): numb
   state.lastAutoSeasons = seasons;
   state.lastAutoLabel = label;
   state.briefing = briefingFrom(state, fromYear,
-    `${label}（自动推进${fmtSeasons(seasons)}）`);
+    `${label}（自动推进${fmtSeasons(seasons)}${seasons < elapsed ? `，已达单次补算上限${AUTO_MAX_SEASONS / 4}年` : ""}）`);
   return seasons;
 }
 
@@ -139,7 +139,7 @@ async function saveState(ctx: Ctx, worldId: number, state: WorldState) {
 
 export const Actions = {
   getState: defineAction({
-    description: "读取当前世界（首次打开时创建起源星：1000人、3个原始文明），并按离开时长补算离线演化（每15分钟1季）、生成简报。",
+    description: "读取当前世界（首次打开时创建起源星：1000人、3个原始文明），并按离开时长补算离线演化（每10分钟1年、每2.5分钟1季，单次最多补算60年）、生成简报。",
     request: z.object({}),
     response: stateResponse,
     async handler(ctx): Promise<StateResponse> {
@@ -324,13 +324,13 @@ export const Actions = {
       markPresent(state);
       await saveState(ctx, active.id, state);
       return buildResponse(ctx, args.enabled
-        ? "自动演化已开启：每小时后台推进约1年，离开后回来还会补算并生成简报。"
+        ? "自动演化已开启：每10分钟后台推进约1年，离开后回来还会按离开时长补算并生成简报（单次最多60年）。"
         : "自动演化已暂停，世界将等你回来。");
     },
   }),
 
   autoEvolution: defineAction({
-    description: "每小时后台自动演化：按真实流逝时间比例推进世界（每15分钟1季、约1年/小时）并记录离线简报；用户暂停离线演化时不推进；与每日演化共用同一水位线，不重复推进同一段时间。",
+    description: "每10分钟后台自动演化：按真实流逝时间比例推进世界（每2.5分钟1季、每10分钟约1年，单次最多补算60年）并记录简报；用户暂停离线演化时不推进；与每日演化共用同一水位线，不重复推进同一段时间。",
     request: z.object({}),
     response: autoResponse,
     async handler(ctx): Promise<AutoResponse> {
@@ -339,7 +339,7 @@ export const Actions = {
   }),
 
   dailyEvolution: defineAction({
-    description: "每日后台演化：与每小时自动演化共用同一水位线，按真实流逝时间比例补推进（不重复计算同一段时间），暂停离线演化时不推进。",
+    description: "每日后台演化：与每10分钟自动演化共用同一水位线，按真实流逝时间比例补推进（不重复计算同一段时间），暂停离线演化时不推进。",
     request: z.object({}),
     response: autoResponse,
     async handler(ctx): Promise<AutoResponse> {
