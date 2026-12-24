@@ -9,7 +9,7 @@
 import { pushArchive, type ArchiveEntry, type ArchiveIds } from "./archive";
 import {
   ensureCultureLayer, godReligionShock, languageDistance, tickCultureYear,
-  type EduState, type Idea, type Language, type Religion, type ResearchProject,
+  type Artifact, type EduState, type Idea, type Language, type Religion, type ResearchProject,
   type SimCtx, type ThoughtSchool, type Work, type Wonder,
 } from "./culture";
 import { tickAcademiaYear } from "./academia";
@@ -37,7 +37,7 @@ export const H = 46;
 export const ERAS = [
   "原始时代", "新石器时代", "青铜时代", "铁器时代", "古典文明时代", "中世纪时代",
 ] as const;
-export const ERA_SCORE = [0, 32, 52, 68, 82, 90]; // composite score thresholds
+export const ERA_SCORE = [0, 32, 52, 68, 82, 91]; // composite score thresholds
 export const ERA_TECH = ERA_SCORE;
 
 const INVENTIONS: Record<number, string[]> = {
@@ -93,7 +93,7 @@ export interface Ruin {
   // their origin, artifacts and sleeping knowledge for archaeology
   originCivId?: number | null; originName?: string; foundedYear?: number;
   condition?: number; heritageKind?: string;
-  artifacts?: import("./culture").Artifact[];
+  artifacts?: Artifact[];
   excavation?: number; excavatedByTribeId?: number | null;
   reusedByTribeId?: number | null;
   knowledgeTechId?: string | null; knowledgeLanguageId?: number | null;
@@ -5197,21 +5197,21 @@ export const ADV_TECH_DEFS: AdvTechDef[] = [
   { id: "coinage", name: "铸币术", domain: "craft", threshold: 3100, prereq: ["bronze"], weight: 6, desc: "统一形制的铸币让税收、工资与远距离贸易精确结算。" },
   { id: "lawcode", name: "成文法典", domain: "social", threshold: 4400, prereq: ["writing"], weight: 7, desc: "律法刻上石碑公之于众，司法从首领的裁量变成制度。" },
   // ---- medieval transition (no modern tech / industrial revolution) ----
-  { id: "paper", name: "纸张制造", domain: "craft", threshold: 3600, prereq: ["writing"], weight: 7, desc: "植物纤维造纸取代昂贵兽皮，抄写与档案成本大降，识字率攀升。" },
-  { id: "math", name: "数学", domain: "craft", threshold: 4200, prereq: ["writing", "astronomy"], weight: 7, desc: "算术与代数让账目、历法与工程计算精确化。" },
-  { id: "geometry", name: "几何学", domain: "build", threshold: 4600, prereq: ["math", "masonry"], weight: 7, desc: "几何测量支撑大型建筑、土地丈量与奇观施工。" },
-  { id: "printing", name: "印刷术", domain: "craft", threshold: 6400, prereq: ["paper"], weight: 9, desc: "雕版与活字让著作批量复制，知识与思想加速传播。" },
-  { id: "mechEng", name: "机械工程", domain: "craft", threshold: 5200, prereq: ["wheel", "iron"], weight: 8, desc: "齿轮、杠杆与传动机构放大人力，作坊与工程提速。" },
-  { id: "watermill", name: "水力机械", domain: "build", threshold: 4400, prereq: ["wheel", "irrigation"], weight: 7, desc: "水车磨坊与水力锻锤日夜不停，粮食加工与冶炼增产。" },
-  { id: "windmill", name: "风力机械", domain: "build", threshold: 4800, prereq: ["wheel", "sailing"], weight: 6, desc: "风车在平原与海岸转动，弥补水力不足之地。" },
-  { id: "metallurgy", name: "冶金改良", domain: "craft", threshold: 5600, prereq: ["iron"], weight: 8, desc: "高炉与淬火工艺让钢铁更廉价坚韧，工具武器升级。" },
-  { id: "shipbuilding", name: "造船技术", domain: "build", threshold: 5000, prereq: ["sailing", "masonry"], weight: 7, desc: "龙骨与多桅帆船能远航载重，海贸规模扩大。" },
-  { id: "cartography", name: "航海制图", domain: "explore", threshold: 4700, prereq: ["sailing", "astronomy"], weight: 7, desc: "海图与罗盘让远航可重复，商路与探索更安全。" },
-  { id: "sanitation", name: "城市卫生", domain: "build", threshold: 4500, prereq: ["masonry", "medicine"], weight: 7, desc: "排水、净水与垃圾处理降低城市疾病与食物腐损。" },
-  { id: "medicalTheory", name: "医学理论", domain: "social", threshold: 5400, prereq: ["medicine", "philosophy"], weight: 7, desc: "体液与病因理论系统化，医师培养与疗效提升。" },
-  { id: "cropRotation", name: "农业轮作", domain: "farm", threshold: 4300, prereq: ["irrigation", "astronomy"], weight: 7, desc: "休耕与豆科轮作恢复地力，粮食产量显著提升。" },
-  { id: "finance", name: "金融与信用", domain: "social", threshold: 5600, prereq: ["coinage", "math"], weight: 8, desc: "票据、借贷与合伙让资本跨越距离，财政与商贸扩张。" },
-  { id: "archEng", name: "建筑工程", domain: "build", threshold: 5800, prereq: ["geometry", "masonry"], weight: 8, desc: "拱券、穹顶与施工组织让大型建筑与奇观成为可能。" },
+  { id: "paper", name: "纸张制造", domain: "craft", threshold: 5200, prereq: ["writing"], weight: 7, desc: "植物纤维造纸取代昂贵兽皮，抄写与档案成本大降，识字率攀升。" },
+  { id: "math", name: "数学", domain: "craft", threshold: 6000, prereq: ["writing", "astronomy"], weight: 7, desc: "算术与代数让账目、历法与工程计算精确化。" },
+  { id: "geometry", name: "几何学", domain: "build", threshold: 6600, prereq: ["math", "masonry"], weight: 7, desc: "几何测量支撑大型建筑、土地丈量与奇观施工。" },
+  { id: "printing", name: "印刷术", domain: "craft", threshold: 9200, prereq: ["paper"], weight: 9, desc: "雕版与活字让著作批量复制，知识与思想加速传播。" },
+  { id: "mechEng", name: "机械工程", domain: "craft", threshold: 7600, prereq: ["wheel", "iron"], weight: 8, desc: "齿轮、杠杆与传动机构放大人力，作坊与工程提速。" },
+  { id: "watermill", name: "水力机械", domain: "build", threshold: 6400, prereq: ["wheel", "irrigation"], weight: 7, desc: "水车磨坊与水力锻锤日夜不停，粮食加工与冶炼增产。" },
+  { id: "windmill", name: "风力机械", domain: "build", threshold: 7000, prereq: ["wheel", "sailing"], weight: 6, desc: "风车在平原与海岸转动，弥补水力不足之地。" },
+  { id: "metallurgy", name: "冶金改良", domain: "craft", threshold: 8200, prereq: ["iron"], weight: 8, desc: "高炉与淬火工艺让钢铁更廉价坚韧，工具武器升级。" },
+  { id: "shipbuilding", name: "造船技术", domain: "build", threshold: 7200, prereq: ["sailing", "masonry"], weight: 7, desc: "龙骨与多桅帆船能远航载重，海贸规模扩大。" },
+  { id: "cartography", name: "航海制图", domain: "explore", threshold: 6800, prereq: ["sailing", "astronomy"], weight: 7, desc: "海图与罗盘让远航可重复，商路与探索更安全。" },
+  { id: "sanitation", name: "城市卫生", domain: "build", threshold: 6600, prereq: ["masonry", "medicine"], weight: 7, desc: "排水、净水与垃圾处理降低城市疾病与食物腐损。" },
+  { id: "medicalTheory", name: "医学理论", domain: "social", threshold: 7800, prereq: ["medicine", "philosophy"], weight: 7, desc: "体液与病因理论系统化，医师培养与疗效提升。" },
+  { id: "cropRotation", name: "农业轮作", domain: "farm", threshold: 6200, prereq: ["irrigation", "astronomy"], weight: 7, desc: "休耕与豆科轮作恢复地力，粮食产量显著提升。" },
+  { id: "finance", name: "金融与信用", domain: "social", threshold: 8200, prereq: ["coinage", "math"], weight: 8, desc: "票据、借贷与合伙让资本跨越距离，财政与商贸扩张。" },
+  { id: "archEng", name: "建筑工程", domain: "build", threshold: 8400, prereq: ["geometry", "masonry"], weight: 8, desc: "拱券、穹顶与施工组织让大型建筑与奇观成为可能。" },
 ];
 export const MEDIEVAL_TECH_IDS = [
   "paper", "math", "geometry", "printing", "mechEng", "watermill",
@@ -5378,7 +5378,7 @@ function addChronicle(s: WorldState, kind: string, text: string) {
   if (!Array.isArray(s.chronicle)) s.chronicle = [];
   s.chronicle.push({ id: s.nextId++, year: s.year, kind, text });
   if (s.chronicle.length > 240) s.chronicle.splice(0, s.chronicle.length - 240);
-  pushArchive(s, kind, text, text, {});
+  // chronicle lines accompany archived events; no duplicate archive row
 }
 function nationHistory(n: Nation, text: string) {
   n.history.push(text);
@@ -6900,8 +6900,8 @@ function judgeEras(s: WorldState, r: Rng, silent = false) {
           (t.urban?.buildings.admin ?? 0) >= 1),
       // medieval: classical foundations + a real medieval tech base +
       // literate institutions (paper/printing/math/mechanics…)
-      !!nation && tribes.some((t) => medievalTechCount(t) >= 4) &&
-        tribes.some((t) => (t.edu?.literacy ?? 0) > 22 ||
+      !!nation && tribes.some((t) => medievalTechCount(t) >= 5) &&
+        tribes.some((t) => (t.edu?.literacy ?? 0) > 28 ||
           (t.urban?.buildings.academy ?? 0) > 0 ||
           (t.urban?.buildings.library ?? 0) > 0),
     ];

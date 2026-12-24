@@ -1,5 +1,5 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { asc, desc, eq } from "drizzle-orm";
+import { and, asc, desc, eq, gte, like, lte, or, sql } from "drizzle-orm";
 import * as schema from "./schema";
 import {
   advance, advanceSeasons, briefingFrom, createWorld, ensureResidentLayer,
@@ -14,6 +14,7 @@ import {
 // (and bounded in compute); the watermark then jumps to now.
 const AUTO_SEASON_MS = 2.5 * 60 * 1000; // 1 year per 10 real minutes
 const AUTO_MAX_SEASONS = 240; // 60 years
+const REV_CONFLICT = "世界刚刚被后台演化推进，请重试";
 
 function fmtSeasons(seasons: number): string {
   if (seasons < 4) return `${seasons}个季节`;
@@ -59,14 +60,24 @@ const autoResponse = z.object({
 type AutoResponse = z.infer<typeof autoResponse>;
 
 async function runAutoEvolution(ctx: Ctx, label: string): Promise<AutoResponse> {
-  const { active } = await loadActive(ctx);
-  const state = parseState(active);
-  const seasons = autoAdvance(state, Date.now(), label);
-  await saveState(ctx, active.id, state);
-  return {
-    advanced: seasons > 0, seasons, years: seasons / 4,
-    year: state.year, briefing: seasons > 0 ? state.briefing : null,
-  };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const { active } = await loadActive(ctx);
+    const state = parseState(active);
+    const seasons = autoAdvance(state, Date.now(), label);
+    try {
+      await saveState(ctx, active.id, state, active.rev);
+    } catch (e) {
+      // another writer advanced first; the shared watermark means a
+      // reload simply finds less (or no) time left to simulate
+      if (attempt === 0 && e instanceof Error && e.message === REV_CONFLICT) continue;
+      throw e;
+    }
+    return {
+      advanced: seasons > 0, seasons, years: seasons / 4,
+      year: state.year, briefing: seasons > 0 ? state.briefing : null,
+    };
+  }
+  throw new Error(REV_CONFLICT);
 }
 
 const worldOut = z.object({
@@ -129,15 +140,70 @@ function parseState(active: { state: string }): WorldState {
   return state;
 }
 
-async function saveState(ctx: Ctx, worldId: number, state: WorldState) {
+// Serialize every mutating action in this process: background
+// auto-evolution, reopen catch-up and manual play can never interleave
+// a load/simulate/save cycle. The `rev` optimistic check below covers
+// writers in other processes.
+let lockChain: Promise<unknown> = Promise.resolve();
+function withLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = lockChain.then(fn, fn);
+  lockChain = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+async function ensureBranchRow(ctx: Ctx, worldId: number, branchId: string) {
   const db = ctx.db<typeof schema>();
-  await db.update(schema.worlds)
-    .set({ state: JSON.stringify(state), name: state.name, updatedAt: new Date() })
-    .where(eq(schema.worlds.id, worldId));
+  await db.insert(schema.historyBranches)
+    .values({ worldId, branchId, parentBranchId: null, forkYear: 0 })
+    .onConflictDoNothing();
+}
+
+/** Flush the state's pending history entries into the permanent archive
+ *  table (dedupe by world+branch+entry id makes retries safe). */
+async function flushArchive(
+  ctx: Ctx, worldId: number, branchId: string,
+  entries: WorldState["pendingArchive"],
+) {
+  if (!entries?.length) return;
+  const db = ctx.db<typeof schema>();
+  await ensureBranchRow(ctx, worldId, branchId);
+  for (let i = 0; i < entries.length; i += 200) {
+    await db.insert(schema.historyArchive).values(
+      entries.slice(i, i + 200).map((e) => ({
+        worldId, branchId, entryId: e.id, year: e.year, kind: e.kind,
+        title: e.title, body: e.body, civId: e.civId, nationId: e.nationId,
+        tribeId: e.tribeId, residentId: e.residentId,
+        entityKind: e.entityKind, entityId: e.entityId, payload: e.payload,
+      })),
+    ).onConflictDoNothing();
+  }
+}
+
+async function saveState(
+  ctx: Ctx, worldId: number, state: WorldState, expectedRev?: number,
+) {
+  const db = ctx.db<typeof schema>();
+  const pending = state.pendingArchive ?? [];
+  state.pendingArchive = [];
+  const branchId = state.branchId || "main";
+  const updated = await db.update(schema.worlds)
+    .set({
+      state: JSON.stringify(state), name: state.name, updatedAt: new Date(),
+      rev: sql`${schema.worlds.rev} + 1`,
+    })
+    .where(expectedRev == null
+      ? eq(schema.worlds.id, worldId)
+      : and(eq(schema.worlds.id, worldId), eq(schema.worlds.rev, expectedRev)))
+    .returning({ id: schema.worlds.id });
+  if (!updated.length) {
+    state.pendingArchive = pending;
+    throw new Error(REV_CONFLICT);
+  }
+  await flushArchive(ctx, worldId, branchId, pending);
   ctx.invalidateQueries();
 }
 
-export const Actions = {
+const RawActions = {
   getState: defineAction({
     description: "读取当前世界（首次打开时创建起源星：1000人、3个原始文明），并按离开时长补算离线演化（每10分钟1年、每2.5分钟1季，单次最多补算60年）、生成简报。",
     request: z.object({}),
@@ -155,7 +221,7 @@ export const Actions = {
       // banner in the UI shows the result, so no duplicate notice.
       autoAdvance(state, now, `离线演化简报（你离开了${awayText}）`);
       state.lastSeenAt = now;
-      await saveState(ctx, active.id, state);
+      await saveState(ctx, active.id, state, active.rev);
       return buildResponse(ctx);
     },
   }),
@@ -169,7 +235,7 @@ export const Actions = {
       const state = parseState(active);
       advance(state, args.years);
       markPresent(state);
-      await saveState(ctx, active.id, state);
+      await saveState(ctx, active.id, state, active.rev);
       return buildResponse(ctx);
     },
   }),
@@ -183,7 +249,7 @@ export const Actions = {
       const state = parseState(active);
       advanceSeasons(state, args.seasons);
       markPresent(state);
-      await saveState(ctx, active.id, state);
+      await saveState(ctx, active.id, state, active.rev);
       return buildResponse(ctx);
     },
   }),
@@ -203,7 +269,7 @@ export const Actions = {
       const state = parseState(active);
       const text = godAction(state, args.kind as GodKind, args.civId, args.x, args.y);
       markPresent(state);
-      await saveState(ctx, active.id, state);
+      await saveState(ctx, active.id, state, active.rev);
       return buildResponse(ctx, text);
     },
   }),
@@ -220,10 +286,17 @@ export const Actions = {
     async handler(ctx, args): Promise<StateResponse> {
       const db = ctx.db<typeof schema>();
       const state = createWorld(args.name, args.seed, args.population, args.civCount);
+      const pending = state.pendingArchive ?? [];
+      state.pendingArchive = [];
       await db.update(schema.worlds).set({ isActive: 0 });
-      await db.insert(schema.worlds).values({
+      const inserted = await db.insert(schema.worlds).values({
         name: state.name, seed: state.seed, state: JSON.stringify(state), isActive: 1,
-      });
+      }).returning({ id: schema.worlds.id });
+      const worldId = inserted[0]?.id;
+      if (worldId != null) {
+        await ensureBranchRow(ctx, worldId, state.branchId || "main");
+        await flushArchive(ctx, worldId, state.branchId || "main", pending);
+      }
       ctx.invalidateQueries();
       return buildResponse(ctx, `新世界「${args.name}」已诞生：${args.population}人，${args.civCount}个原始文明。`);
     },
@@ -244,7 +317,7 @@ export const Actions = {
         const now = Date.now();
         autoAdvance(state, now, "离线演化简报（这个世界在你不在时继续生长）");
         state.lastSeenAt = now;
-        await saveState(ctx, active.id, state);
+        await saveState(ctx, active.id, state, active.rev);
       }
       return buildResponse(ctx);
     },
@@ -258,6 +331,8 @@ export const Actions = {
       const { db, rows, active } = await loadActive(ctx);
       if (rows.length <= 1) throw new Error("至少保留一个世界");
       await db.delete(schema.snapshots).where(eq(schema.snapshots.worldId, args.worldId));
+      await db.delete(schema.historyArchive).where(eq(schema.historyArchive.worldId, args.worldId));
+      await db.delete(schema.historyBranches).where(eq(schema.historyBranches.worldId, args.worldId));
       await db.delete(schema.worlds).where(eq(schema.worlds.id, args.worldId));
       if (active.id === args.worldId) {
         const rest = rows.filter((r) => r.id !== args.worldId);
@@ -295,9 +370,23 @@ export const Actions = {
       if (!snap) throw new Error("快照不存在");
       const state = JSON.parse(snap.state) as WorldState;
       ensureResidentLayer(state);
+      // fork a new history branch: the abandoned future stays archived on
+      // the old branch and never pollutes queries on the restored line
+      const parentBranch = state.branchId || "main";
+      const pending = state.pendingArchive ?? [];
+      state.pendingArchive = [];
+      await flushArchive(ctx, active.id, parentBranch, pending);
+      const newBranch = `b${Date.now().toString(36)}-${snap.id}`;
+      const db2 = ctx.db<typeof schema>();
+      await ensureBranchRow(ctx, active.id, parentBranch);
+      await db2.insert(schema.historyBranches).values({
+        worldId: active.id, branchId: newBranch,
+        parentBranchId: parentBranch, forkYear: snap.year,
+      }).onConflictDoNothing();
+      state.branchId = newBranch;
       markPresent(state); // restored past is not re-simulated as absence
-      await saveState(ctx, active.id, state);
-      return buildResponse(ctx, `已回溯到快照「${snap.name}」（${snap.year}年）。`);
+      await saveState(ctx, active.id, state, active.rev);
+      return buildResponse(ctx, `已回溯到快照「${snap.name}」（${snap.year}年），历史自此分叉，旧未来已归档封存。`);
     },
   }),
 
@@ -322,10 +411,107 @@ export const Actions = {
       const state = parseState(active);
       state.offlineEnabled = args.enabled;
       markPresent(state);
-      await saveState(ctx, active.id, state);
+      await saveState(ctx, active.id, state, active.rev);
       return buildResponse(ctx, args.enabled
         ? "自动演化已开启：每10分钟后台推进约1年，离开后回来还会按离开时长补算并生成简报（单次最多60年）。"
         : "自动演化已暂停，世界将等你回来。");
+    },
+  }),
+
+  getArchive: defineAction({
+    description: "分页查询永久文明历史档案：可按种类、文明、国家、人物、实体、年份范围与关键词筛选；快照回溯后的旧未来不会混入当前历史分支。",
+    request: z.object({
+      kind: z.string().trim().max(24).nullable().default(null),
+      civId: z.number().int().nullable().default(null),
+      nationId: z.number().int().nullable().default(null),
+      residentId: z.number().int().nullable().default(null),
+      entityKind: z.string().trim().max(24).nullable().default(null),
+      entityId: z.number().int().nullable().default(null),
+      search: z.string().trim().max(60).nullable().default(null),
+      yearFrom: z.number().int().min(0).max(100000).nullable().default(null),
+      yearTo: z.number().int().min(0).max(100000).nullable().default(null),
+      page: z.number().int().min(0).max(100000).default(0),
+      pageSize: z.number().int().min(5).max(80).default(30),
+    }),
+    response: z.object({
+      total: z.number(), page: z.number(), pageSize: z.number(),
+      branchId: z.string(),
+      kinds: z.array(z.object({ kind: z.string(), count: z.number() })),
+      entries: z.array(z.object({
+        id: z.number(), year: z.number(), kind: z.string(),
+        title: z.string(), body: z.string(),
+        civId: z.number().nullable(), nationId: z.number().nullable(),
+        tribeId: z.number().nullable(), residentId: z.number().nullable(),
+        entityKind: z.string().nullable(), entityId: z.number().nullable(),
+        hasPayload: z.boolean(),
+      })),
+    }),
+    async handler(ctx, args) {
+      const { active } = await loadActive(ctx);
+      const state = parseState(active);
+      const db = ctx.db<typeof schema>();
+      const branchId = state.branchId || "main";
+      await ensureBranchRow(ctx, active.id, branchId);
+      // branch chain: current branch in full, ancestors only to fork year
+      const branchRows = await db.select().from(schema.historyBranches)
+        .where(eq(schema.historyBranches.worldId, active.id));
+      const byBranch = new Map(branchRows.map((b) => [b.branchId, b]));
+      const chain: { branch: string; maxYear: number | null }[] = [];
+      let cursor: string | null = branchId;
+      let maxYear: number | null = null;
+      const guard = new Set<string>();
+      while (cursor && !guard.has(cursor)) {
+        guard.add(cursor);
+        chain.push({ branch: cursor, maxYear });
+        const row = byBranch.get(cursor);
+        if (!row?.parentBranchId) break;
+        maxYear = maxYear == null ? row.forkYear : Math.min(maxYear, row.forkYear);
+        cursor = row.parentBranchId;
+      }
+      const branchCond = or(...chain.map((c) => c.maxYear == null
+        ? eq(schema.historyArchive.branchId, c.branch)
+        : and(eq(schema.historyArchive.branchId, c.branch),
+            lte(schema.historyArchive.year, c.maxYear))));
+      const conds = [eq(schema.historyArchive.worldId, active.id), branchCond];
+      if (args.kind) conds.push(eq(schema.historyArchive.kind, args.kind));
+      if (args.civId != null) conds.push(eq(schema.historyArchive.civId, args.civId));
+      if (args.nationId != null) conds.push(eq(schema.historyArchive.nationId, args.nationId));
+      if (args.residentId != null) conds.push(eq(schema.historyArchive.residentId, args.residentId));
+      if (args.entityKind) conds.push(eq(schema.historyArchive.entityKind, args.entityKind));
+      if (args.entityId != null) conds.push(eq(schema.historyArchive.entityId, args.entityId));
+      if (args.yearFrom != null) conds.push(gte(schema.historyArchive.year, args.yearFrom));
+      if (args.yearTo != null) conds.push(lte(schema.historyArchive.year, args.yearTo));
+      if (args.search) {
+        const pattern = `%${args.search.replace(/[%_]/g, "")}%`;
+        conds.push(or(like(schema.historyArchive.title, pattern),
+          like(schema.historyArchive.body, pattern)));
+      }
+      const where = and(...conds);
+      const totalRows = await db.select({ n: sql<number>`count(*)` })
+        .from(schema.historyArchive).where(where);
+      const kindRows = await db
+        .select({ kind: schema.historyArchive.kind, n: sql<number>`count(*)` })
+        .from(schema.historyArchive)
+        .where(and(eq(schema.historyArchive.worldId, active.id), branchCond))
+        .groupBy(schema.historyArchive.kind);
+      const rows = await db.select().from(schema.historyArchive)
+        .where(where)
+        .orderBy(desc(schema.historyArchive.year), desc(schema.historyArchive.entryId))
+        .limit(args.pageSize)
+        .offset(args.page * args.pageSize);
+      return {
+        total: Number(totalRows[0]?.n ?? 0),
+        page: args.page, pageSize: args.pageSize, branchId,
+        kinds: kindRows.map((k) => ({ kind: k.kind, count: Number(k.n) }))
+          .sort((a, b) => b.count - a.count),
+        entries: rows.map((e) => ({
+          id: e.entryId, year: e.year, kind: e.kind, title: e.title,
+          body: e.body, civId: e.civId, nationId: e.nationId,
+          tribeId: e.tribeId, residentId: e.residentId,
+          entityKind: e.entityKind, entityId: e.entityId,
+          hasPayload: e.payload != null,
+        })),
+      };
     },
   }),
 
@@ -346,4 +532,13 @@ export const Actions = {
       return runAutoEvolution(ctx, "每日演化简报");
     },
   }),
-} satisfies ActionsModule;
+};
+
+// Every action runs under the world lock so background evolution,
+// offline catch-up and manual play never simulate/save concurrently.
+type AnyAction = { handler: (ctx: Ctx, args: never) => Promise<unknown> };
+for (const action of Object.values(RawActions) as AnyAction[]) {
+  const original = action.handler.bind(action);
+  action.handler = (ctx: Ctx, args: never) => withLock(() => original(ctx, args));
+}
+export const Actions = RawActions satisfies ActionsModule;

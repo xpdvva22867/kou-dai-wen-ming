@@ -15,6 +15,13 @@
       "when": 1798125646190,
       "tag": "0002_worlds_and_snapshots",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1798152724791,
+      "tag": "0003_history_archive_branches_and_world_rev",
+      "breakpoints": true
     }
   ]
 }

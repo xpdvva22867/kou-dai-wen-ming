@@ -78,27 +78,28 @@ function planWonders(
       ["temple", domShare * 62 + (tribe.culture?.cohesion ?? 50) * 0.3],
       ["tomb", nation?.polity === "monarchy" ? 44 + ambition * 0.35 : 8],
       ["palace", nation ? 40 + ambition * 0.4 : 6],
-      ["library", academia * 0.95 + (tribe.edu?.literacy ?? 0) * 0.4],
+      ["library", academia * 0.78 + (tribe.edu?.literacy ?? 0) * 0.34],
       ["statue", ambition * 0.55 + (ruler.fame ?? 0) * 0.3],
-      ["observatory", academia * 0.7 + (ctx.hasAdv(tribe, "astronomy") ? 26 : 0)],
+      ["observatory", academia * 0.58 + (ctx.hasAdv(tribe, "astronomy") ? 22 : 0)],
       ["wall", (tribe.warExhaustion ?? 0) * 1.1 + (isCapital ? 26 : 10)],
       ["monument", nation ? 34 + (s.year - nation.foundedYear > 40 ? 18 : 0) : 16],
       ["irrigation", tribe.buildings.farms > 4 ? 42 + pop / 26 : 8],
     ];
     const viable = scores
-      .filter(([kind, score]) => score > 52 &&
+      .filter(([kind, score]) => score > 58 &&
         pop >= WONDER_DEFS[kind].minPop &&
         WONDER_DEFS[kind].prereq.every((pre) => ctx.hasAdv(tribe, pre, 20)) &&
         !s.wonders.some((w) => w.tribeId === tribe.id && w.kind === kind &&
           w.phase !== "ruined"))
       .sort((a, b) => b[1] - a[1]);
     const pick = viable[0];
-    if (!pick || !r.chance(0.16)) continue;
+    if (!pick || !r.chance(0.11)) continue;
     const kind = pick[0];
     const def = WONDER_DEFS[kind];
     const religion = religionById(s, dominantReligionId(tribe));
-    const name = kind === "temple" && religion
+    const name = kind === "temple" && religion && religion.name.length <= 7
       ? `${tribe.cityName}${religion.name}大神庙`
+      : kind === "temple" ? `${tribe.cityName}大神庙`
       : kind === "tomb" ? `${ruler.house}氏皇陵`
       : kind === "palace" ? `${nation?.name ?? tribe.name}大宫殿`
       : kind === "library" ? `${tribe.cityName}大图书馆`
@@ -131,9 +132,6 @@ function planWonders(
     ctx.addEvent(s, "奇观", `${name}立项`,
       `${ruler.name}召集建筑师与祭司，规划在${tribe.cityName}兴建${WONDER_LABELS[kind]}「${name}」。需筹集${Object.entries(def.cost).map(([k, v]) => `${v}份${k === "stone" ? "石料" : k === "wood" ? "木材" : k === "food" ? "食物" : k === "hide" ? "兽皮" : "矿石"}`).join("、")}，工程将持续多年，成败系于国力与民心。`,
       tribe.civId, { tribeId: tribe.id, nationId: nation?.id ?? null, residentId: ruler.id, entityKind: "wonder", entityId: wonder.id });
-    pushArchive(s, "奇观", `${name}立项`,
-      `${s.year}年，${ruler.name}在${tribe.cityName}（坐标${wonder.x},${wonder.y}）立项兴建${WONDER_LABELS[kind]}「${name}」，所属时代${wonder.era}。`,
-      { civId: tribe.civId, tribeId: tribe.id, nationId: nation?.id ?? null, residentId: ruler.id, entityKind: "wonder", entityId: wonder.id });
   }
 }
 function wonderOffset(id: number): number { return (id * 37) % 9; }
@@ -229,9 +227,6 @@ function tickWonders(s: WorldState, r: RngLike, ctx: SimCtx) {
           `历经立项、筹集、运输与施工，${WONDER_LABELS[wonder.kind]}「${wonder.name}」在${tribe.cityName}落成。${wonder.builderName}的名字与这座建筑一起被刻进历史，它将在360°星球上长久矗立。`,
           wonder.civId, { tribeId: tribe.id, nationId: wonder.nationId, entityKind: "wonder", entityId: wonder.id });
         ctx.addChronicle(s, "奇观", `${wonder.name}建成`);
-        pushArchive(s, "奇观", `${wonder.name}建成`,
-          `${wonder.name}（${WONDER_LABELS[wonder.kind]}，${wonder.builderName}主持，${wonder.startedYear}年立项）于${s.year}年在坐标(${wonder.x},${wonder.y})建成，文化价值${Math.round(wonder.culturalValue)}。`,
-          { civId: wonder.civId, tribeId: tribe.id, nationId: wonder.nationId, residentId: wonder.builderId, entityKind: "wonder", entityId: wonder.id });
       }
       continue;
     }
@@ -535,9 +530,6 @@ function tickArchaeology(
       ctx.addEvent(s, "遗迹", `${host.name}在${ruin.name}出土${artifact.name}`,
         `${leader.name}的队伍掘出${artifact.year}年前后的${artifact.material}「${artifact.name}」（保存度${Math.round(artifact.condition)}%），鉴定为${ruin.originName}遗物。文物被送往${host.cityName}收藏研究。`,
         host.civId, { tribeId: host.id, residentId: leader.id, entityKind: "ruin", entityId: ruin.id });
-      pushArchive(s, "遗迹", `${artifact.name}出土`,
-        `${s.year}年，${leader.name}在${ruin.name}发掘出${artifact.material}「${artifact.name}」（${artifact.year}年，${ruin.originName}）。`,
-        { civId: host.civId, tribeId: host.id, residentId: leader.id, entityKind: "ruin", entityId: ruin.id });
     }
     // deep excavation recovers knowledge, language, works, traditions
     if ((ruin.excavation ?? 0) >= 55 && !ruin.knowledgeRecovered) {
@@ -574,9 +566,6 @@ function recoverHeritage(
     ctx.addEvent(s, "语言", `${host.name}破译了${lang.name}`,
       `${leader.name}对照铭文、文物与邻族歌谣，终于读懂${lang.name}。${ruin.originName}的律法、史诗与账目第一次向后世敞开。`,
       host.civId, { tribeId: host.id, residentId: leader.id, entityKind: "language", entityId: lang.id });
-    pushArchive(s, "语言", `${lang.name}被破译`,
-      `${s.year}年，${leader.name}（${host.name}）在${ruin.name}破译${lang.name}。`,
-      { civId: host.civId, tribeId: host.id, residentId: leader.id, entityKind: "language", entityId: lang.id });
   }
   // restore a lost technique from records and artifacts
   if (ruin.knowledgeTechId) {
@@ -588,9 +577,6 @@ function recoverHeritage(
       ctx.addEvent(s, "遗迹", `${host.name}从${ruin.name}恢复${def.name}知识`,
         `铭文与器物拼凑出失传的${def.name}。${host.name}的匠人按古法复原，断代的技术在后世手中复活。`,
         host.civId, { tribeId: host.id, residentId: leader.id, entityKind: "ruin", entityId: ruin.id });
-      pushArchive(s, "科技", `${def.name}经考古恢复`,
-        `${s.year}年，${host.name}在${ruin.name}恢复${ruin.originName}的${def.name}知识。`,
-        { civId: host.civId, tribeId: host.id, residentId: leader.id, entityKind: "ruin", entityId: ruin.id });
     }
   }
   // rediscover a lost work of the origin civilization
@@ -619,9 +605,6 @@ function recoverHeritage(
       ctx.addEvent(s, "文化", `${host.name}继承${originCiv.name}的传统`,
         `考古发现让${host.name}重新认识灭亡于${originCiv.diedYear ?? "?"}年的${originCiv.name}。他们复原其祭仪、借用其词汇、讲述其史诗——一个消亡数百年的文明以这种方式复兴。`,
         host.civId, { tribeId: host.id, residentId: leader.id, entityKind: "ruin", entityId: ruin.id });
-      pushArchive(s, "文化", `${originCiv.name}传统复兴`,
-        `${s.year}年，${host.name}经${ruin.name}考古继承${originCiv.name}传统，文明断代被重新接续。`,
-        { civId: host.civId, tribeId: host.id, residentId: leader.id, entityKind: "ruin", entityId: ruin.id });
     }
   }
   const civ = s.civs.find((c) => c.id === host.civId);

@@ -319,13 +319,12 @@ export function foundReligion(
   if (!founder.title) founder.title = kind === "atheist" ? "无神思想家" : "先知";
   ctx.addDeed(founder, `${s.year}年创立${name}`);
   ctx.log(founder, `${s.year}年，我把多年的感悟讲给族人听，${name}由此诞生。`);
-  ctx.addEvent(s, "宗教", `${name}在${tribe.name}诞生`,
+  if (!(s as unknown as { migratingCulture?: boolean }).migratingCulture) {
+    ctx.addEvent(s, "宗教", `${name}在${tribe.name}诞生`,
     `${cause}。${founder.name}（${founder.traits.join("、")}）的讲述打动了族人，${RELIGION_KIND_LABELS[kind]}「${name}」以${tribe.cityName}为圣地，教义、仪式与象征（${religion.symbol}）开始成形。`,
     tribe.civId,
     { tribeId: tribe.id, residentId: founder.id, entityKind: "religion", entityId: religion.id });
-  pushArchive(s, "宗教", `${name}创立`,
-    `${s.year}年，${founder.name}在${tribe.cityName}创立${RELIGION_KIND_LABELS[kind]}「${name}」。${cause}。教义：${religion.doctrine}`,
-    { civId: tribe.civId, tribeId: tribe.id, residentId: founder.id, entityKind: "religion", entityId: religion.id });
+  }
   return religion;
 }
 
@@ -344,6 +343,7 @@ export function foundLanguage(
     decipheredYear: null, decipheredByTribeId: null, note,
   };
   s.languages.push(lang);
+  if ((s as unknown as { migratingCulture?: boolean }).migratingCulture) return lang;
   pushArchive(s, "语言", `${name}形成`,
     `${s.year}年，${tribe.name}的语言分化为「${name}」。${note}当前文字阶段：${SCRIPT_LABELS[lang.scriptStage]}。`,
     { civId: tribe.civId, tribeId: tribe.id, entityKind: "language", entityId: lang.id });
@@ -376,7 +376,8 @@ export function ensureCultureLayer(s: WorldState, ctx: SimCtx, r?: RngLike): boo
   if (!s.branchId) s.branchId = "main";
   if (!Array.isArray(s.powerHistory)) s.powerHistory = [];
   void r;
-
+  (s as unknown as { migratingCulture?: boolean }).migratingCulture = true;
+  try {
   const tribes = (s.tribes ?? []).filter((t) => t.alive);
   for (const tribe of tribes) {
     const members = ctx.members(s, tribe.id);
@@ -399,7 +400,9 @@ export function ensureCultureLayer(s: WorldState, ctx: SimCtx, r?: RngLike): boo
       .replace(/（含.*$/, "").replace(/·新方言$/, "语");
     let lang = s.languages.find((l) => l.name === langName && l.civId === tribe.civId);
     if (!lang) {
-      lang = foundLanguage(s, ctx, tribe, langName, null,
+      const takenName = s.languages.some((l) => l.name === langName);
+      lang = foundLanguage(s, ctx, tribe,
+        takenName ? `${tribe.cityName}${langName}` : langName, null,
         `源自${tribe.name}自${tribe.foundedYear}年以来在${tribe.cityName}一带的生活与迁徙。`);
       lang.foundedYear = tribe.foundedYear;
     }
@@ -414,8 +417,10 @@ export function ensureCultureLayer(s: WorldState, ctx: SimCtx, r?: RngLike): boo
           .sort((a, b) => (b.pers?.wise ?? 50) - (a.pers?.wise ?? 50))[0] ??
         members[0];
       if (founder) {
+        const taken = s.religions.some((x) => x.alive && x.name === faith);
         religion = foundReligion(s, ctx, tribe, founder, kindFromFaith(faith),
-          faith, `${tribe.name}世代相传的${faith}在${tribe.cityName}的篝火旁凝聚成形`,
+          taken ? `${tribe.name}·${faith}` : faith,
+          `${tribe.name}世代相传的${faith}在${tribe.cityName}的篝火旁凝聚成形`,
           null);
         religion.foundedYear = tribe.foundedYear;
         religion.history = [`${tribe.foundedYear}年前后，${faith}在${tribe.name}中成形，${founder.name}是其最早的讲述者之一`];
@@ -456,6 +461,18 @@ export function ensureCultureLayer(s: WorldState, ctx: SimCtx, r?: RngLike): boo
   for (const ruin of s.ruins ?? []) {
     if (ruin.condition === undefined) ruin.condition = ruin.discovered ? 62 : 78;
     if (!Array.isArray(ruin.artifacts)) ruin.artifacts = [];
+    if (ruin.artifacts.length === 0 && ruin.originCivId == null) {
+      const mats = ["铭文石板", "玉器", "青铜器", "壁画残片"];
+      for (let i = 0; i < 3; i++) {
+        ruin.artifacts.push({
+          id: s.nextId++, name: `${ruin.name}${mats[i % mats.length]}`,
+          material: mats[i % mats.length] as string,
+          year: Math.max(1, s.year - 400 - i * 37), civId: null,
+          condition: 44 + ((ruin.id * 17 + i * 23) % 44),
+          foundById: null, foundByName: null, foundYear: null,
+        });
+      }
+    }
     if (ruin.excavation === undefined) ruin.excavation = 0;
     if (ruin.originCivId === undefined) ruin.originCivId = null;
     if (!ruin.heritageKind) ruin.heritageKind = ruin.kind;
@@ -473,6 +490,9 @@ export function ensureCultureLayer(s: WorldState, ctx: SimCtx, r?: RngLike): boo
   }
   s.cultureVersion = 1;
   return true;
+  } finally {
+    delete (s as unknown as { migratingCulture?: boolean }).migratingCulture;
+  }
 }
 
 /** Creator interventions shake faith: each civilization reads the same
@@ -572,7 +592,7 @@ export function tickCultureYear(s: WorldState, r: RngLike, ctx: SimCtx) {
       kind = "mono";
       cause = `造物主的神迹之后，${tribe.name}中有人宣称：诸神之上只有一位造物主，${tribe.culture?.totem ?? "图腾"}正是祂的记号`;
     } else if (literacy > 30 && ctx.hasAdv(tribe, "philosophy", 18) && !hasAtheist &&
-        (recentShock && !shock?.benevolent || (tribe.inequality ?? 0) > 46) &&
+        (recentShock && !shock?.benevolent || (tribe.inequality ?? 0) > 0.4) &&
         r.chance(0.1)) {
       kind = "atheist";
       cause = `灾难与不公让${tribe.name}的学者开始质疑：若神明存在，为何沉默？他们转向观察与记录`;
@@ -607,6 +627,11 @@ export function tickCultureYear(s: WorldState, r: RngLike, ctx: SimCtx) {
   }
 
   // ---- spread along borders, trade routes and mission ----
+  const priestCounts = new Map<number, number>();
+  for (const t of tribes) {
+    priestCounts.set(t.id, (membersOf.get(t.id) ?? [])
+      .filter((p) => p.job === "priest").length);
+  }
   const routePairs = new Set<string>();
   for (const rt of s.routes ?? []) routePairs.add(`${Math.min(rt.a, rt.b)}-${Math.max(rt.a, rt.b)}`);
   for (let i = 0; i < tribes.length; i++) {
@@ -626,14 +651,13 @@ export function tickCultureYear(s: WorldState, r: RngLike, ctx: SimCtx) {
         if (!rel?.alive) continue;
         const hostShares = host.religionShares ?? (host.religionShares = {});
         const current = hostShares[srcDom] ?? 0;
-        const priests = (membersOf.get(source.id) ?? [])
-          .filter((p) => p.job === "priest").length;
+        const priests = priestCounts.get(source.id) ?? 0;
         const nation = ctx.nationOf(s, host);
         const suppressed = nation?.religiousPolicy === "压制异教" &&
           nation.officialReligionId != null && nation.officialReligionId !== srcDom;
         const resistance = clamp((host.culture?.cohesion ?? 50) / 130 +
           (suppressed ? 0.55 : 0) - rel.tolerance / 260, 0.08, 1.2);
-        const gain = flow * (rel.missionary / 100) * 0.028 *
+        const gain = flow * (rel.missionary / 100) * 0.016 *
           (1 + priests * 0.22) * (1 - current) / resistance;
         if (gain > 0.0006) {
           hostShares[srcDom] = clamp(current + gain, 0, 0.96);
@@ -674,12 +698,12 @@ export function tickCultureYear(s: WorldState, r: RngLike, ctx: SimCtx) {
     const members = membersOf.get(tribe.id) ?? [];
     // schism: a confident, drifting tribe re-reads the doctrine its own way
     if (dom && domShare > 0.42 && (tribe.cultureDrift ?? 0) > 62 &&
-        (popOf.get(tribe.id) ?? 0) > 260 && r.chance(0.045)) {
+        (popOf.get(tribe.id) ?? 0) > 260 && r.chance(0.02)) {
       const founder = prophetCandidate(members, 60) ??
         members.find((p) => p.job === "priest" && p.age >= 28);
       if (founder) {
         const branch = foundReligion(s, ctx, tribe, founder, dom.kind,
-          `${tribe.cityName}${dom.name}支派`,
+          dom.name.length > 7 ? `${tribe.cityName}支派` : `${tribe.cityName}${dom.name}支派`,
           `${tribe.name}与${dom.name}的母会渐行渐远，${founder.name}宣称教义应在${tribe.cityName}按本地习俗重新诠释`,
           dom.id);
         branch.doctrine = `${dom.doctrine}（${tribe.cityName}支派强调${tribe.culture?.values?.[0] ?? "本地传统"}，与母会产生分歧。）`;
@@ -688,9 +712,6 @@ export function tickCultureYear(s: WorldState, r: RngLike, ctx: SimCtx) {
         shares[dom.id] = domShare * 0.54;
         normalizeShares(tribe);
         histPush(dom.history, `${s.year}年，${branch.name}自${dom.name}分裂而出`);
-        pushArchive(s, "宗教", `${branch.name}分裂`,
-          `${s.year}年，${founder.name}带领${tribe.name}自${dom.name}分出支派。`,
-          { civId: tribe.civId, tribeId: tribe.id, residentId: founder.id, entityKind: "religion", entityId: branch.id });
       }
     }
     // reform: literate clergy rewrite doctrine
@@ -715,7 +736,7 @@ export function tickCultureYear(s: WorldState, r: RngLike, ctx: SimCtx) {
     // fusion: two faiths sharing one camp for generations merge
     const strong = Object.entries(shares).filter(([, v]) => v > 0.24)
       .sort((x, y) => y[1] - x[1]);
-    if (strong.length >= 2 && r.chance(0.035)) {
+    if (strong.length >= 2 && r.chance(0.012)) {
       const [idA, shareA] = strong[0] as [string, number];
       const [idB, shareB] = strong[1] as [string, number];
       const relA = religionById(s, Number(idA)), relB = religionById(s, Number(idB));
@@ -724,7 +745,7 @@ export function tickCultureYear(s: WorldState, r: RngLike, ctx: SimCtx) {
           relA.kind !== "atheist" && relB.kind !== "atheist") {
         const merged = foundReligion(s, ctx, tribe, founder,
           relA.kind === "mono" || relB.kind === "mono" ? "mono" : "poly",
-          `${relA.name}与${relB.name}合流教`,
+          `${tribe.cityName}合流教`,
           `${tribe.name}的祭坛上两种象征并置多年，${founder.name}将两套仪式编成一部`,
           relA.id);
         merged.mergedFrom = [relA.id, relB.id];
@@ -911,14 +932,11 @@ function tickLanguages(
       ctx.addEvent(s, "语言", `${lang.name}的文字演进为${SCRIPT_LABELS[lang.scriptStage]}`,
         `${tribe.name}的书吏与学者不断简化和规范符号，${lang.name}从${SCRIPT_LABELS[lang.scriptStage - 1]}演进为${SCRIPT_LABELS[lang.scriptStage]}。法律、账目、史诗与教义自此能被更准确地记录。`,
         tribe.civId, { tribeId: tribe.id, entityKind: "language", entityId: lang.id });
-      pushArchive(s, "语言", `${lang.name}文字演进`,
-        `${s.year}年，${lang.name}演进为${SCRIPT_LABELS[lang.scriptStage]}（推动者：${tribe.name}）。`,
-        { civId: tribe.civId, tribeId: tribe.id, entityKind: "language", entityId: lang.id });
       void works;
     }
     // dialect split: isolation + drift breeds a new tongue
-    if ((tribe.cultureDrift ?? 0) > 74 && (popOf.get(tribe.id) ?? 0) > 200 &&
-        r.chance(0.05)) {
+    if ((tribe.cultureDrift ?? 0) > 42 && (popOf.get(tribe.id) ?? 0) > 200 &&
+        r.chance(0.06)) {
       const parent = lang;
       const name = `${tribe.cityName}${parent.name.replace(/语.*$/, "")}方言语`;
       if (!s.languages.some((l) => l.name === name && l.speakers > 0)) {
@@ -960,7 +978,7 @@ function tickIdeas(
     const inequality = tribe.inequality ?? 0;
     const nation = ctx.nationOf(s, tribe);
     const candidates: [IdeaKind, number, string][] = [
-      ["equality", inequality > 44 && literacy > 8 ? 0.05 : 0,
+      ["equality", inequality > 0.33 && literacy > 8 ? 0.055 : 0,
         `财富差距拉大，${tribe.name}的穷人开始追问：为何篝火旁的位置生来不同`],
       ["freedom", literacy > 22 && (nation?.religiousPolicy === "压制异教" ||
         (tribe.unrest ?? 0) > 52) ? 0.045 : 0,
@@ -1000,9 +1018,6 @@ function tickIdeas(
       ctx.addEvent(s, "思想", `${IDEA_LABELS[kind]}在${tribe.name}兴起`,
         `${cause}。${founder.name}的言论经学派、著作与市集流传，${IDEA_LABELS[kind]}开始改变人们对秩序的想象。`,
         tribe.civId, { tribeId: tribe.id, residentId: founder.id, entityKind: "idea", entityId: idea.id });
-      pushArchive(s, "思想", `${idea.name}诞生`,
-        `${s.year}年，${founder.name}在${tribe.cityName}提出${IDEA_LABELS[kind]}。${cause}。`,
-        { civId: tribe.civId, tribeId: tribe.id, residentId: founder.id, entityKind: "idea", entityId: idea.id });
       break;
     }
   }
@@ -1014,7 +1029,7 @@ function tickIdeas(
       .filter((w) => w.locationTribeIds.includes(tribe.id) && w.status !== "lost")
       .reduce((a, w) => a + w.influence, 0);
     const drivers: Record<IdeaKind, number> = {
-      equality: ((tribe.inequality ?? 0) - 38) / 900 + literacy / 6000,
+      equality: ((tribe.inequality ?? 0) - 0.3) / 26 + literacy / 6000,
       freedom: literacy / 4200 + ((tribe.unrest ?? 30) - 40) / 1400,
       reform: (tribe.edu?.academia ?? 0) / 3800 + worksInfluence / 26000,
       monarchy: (tribe.gov === "hereditary" ? 0.006 : -0.001) +
@@ -1091,9 +1106,6 @@ function tickIdeas(
         ctx.addEvent(s, "思想", `${n.name}在改革思想推动下修订法律`,
           `改革主义已影响${Math.round(reform * 100)}%的人口。${n.rulerName}选择${stance}新思想，修订了「${harshest.name}」，并拨款兴办学校。`,
           n.civId, { nationId: n.id });
-        pushArchive(s, "思想", `${n.name}法律改革`,
-          `${s.year}年，改革思想（影响${Math.round(reform * 100)}%人口）推动${n.name}修订「${harshest.name}」，统治者态度：${stance}。`,
-          { civId: n.civId, nationId: n.id });
       }
       n.educationFund = (n.educationFund ?? 0) + 6;
     }

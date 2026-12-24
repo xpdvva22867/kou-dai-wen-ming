@@ -1,18 +1,34 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ACTION_LABELS, CITY_TIER_LABELS, CODE_BIOME, ERAS, H, HAZARD_LABELS, W,
-  dipStatusOf, relationOf, stageOf,
+  WONDER_LABELS, dipStatusOf, dominantReligionId, relationOf, stageOf,
   type Biome, type Civ, type WorldState,
 } from "../../server/src/sim";
 
 export type MapLayer = "terrain" | "power" | "state" | "city" | "density"
-  | "era" | "diplomacy" | "trade" | "culture";
+  | "era" | "diplomacy" | "trade" | "culture"
+  | "religion" | "language" | "education" | "academia" | "wonders"
+  | "ruins" | "history";
 const LAYERS: [MapLayer, string][] = [
   ["terrain", "地形"], ["power", "势力"], ["state", "国家"], ["city", "城市"],
   ["density", "人口"], ["era", "时代"], ["diplomacy", "外交"],
-  ["trade", "贸易"], ["culture", "文化"],
+  ["trade", "贸易"], ["culture", "文化"], ["religion", "宗教"],
+  ["language", "语言"], ["education", "教育"], ["academia", "学术"],
+  ["wonders", "奇观"], ["ruins", "遗迹"], ["history", "历史势力"],
 ];
-const ERA_COLORS = ["#8a7a5c", "#7bc96f", "#e0a100", "#9aa7b8", "#d64f8a"];
+const ERA_COLORS = ["#8a7a5c", "#7bc96f", "#e0a100", "#9aa7b8", "#d64f8a", "#7c5cd6"];
+const WONDER_ICONS: Record<string, string> = {
+  temple: "⛩", tomb: "⚰", palace: "🏯", library: "📚", statue: "🗿",
+  observatory: "🔭", wall: "🧱", monument: "🗼", irrigation: "🌊",
+};
+function decodeRle(rle: string): number[] {
+  const out: number[] = [];
+  for (const part of rle.split(",")) {
+    const [id, count] = part.split(":").map(Number);
+    for (let i = 0; i < (count ?? 0); i++) out.push(id ?? 0);
+  }
+  return out;
+}
 const CULTURE_PALETTE = ["#e4572e", "#2ea86b", "#7c5cd6", "#e0a100", "#2e9be4",
   "#d64f8a", "#4fc3a1", "#b5651d", "#5b8def", "#a3c614", "#c65df0", "#3fb8af"];
 export const cultureColor = (cultureId: number) =>
@@ -237,6 +253,10 @@ export function PlanetMap({ state, selectedCivId, tile, onSelect, focus,
   const [layer, setLayer] = useState<MapLayer>("terrain");
   const layerRef = useRef<MapLayer>("terrain");
   layerRef.current = layer;
+  const [histIdx, setHistIdx] = useState<number | null>(null);
+  const histRef = useRef<{ idx: number | null; cacheYear: number; owners: number[] }>(
+    { idx: null, cacheYear: -1, owners: [] });
+  histRef.current.idx = histIdx;
 
   const derived = useMemo(() => derive(state), [state]);
   const stateRef = useRef(state);
@@ -512,23 +532,49 @@ export function PlanetMap({ state, selectedCivId, tile, onSelect, focus,
         // territory tint: real tribe borders from the simulation's
         // influence grid, coloured by the active map layer
         const layerNow = layerRef.current;
-        const ownerId = (s.territoryMap ?? [])[y * W + x] ?? 0;
+        let ownerId = (s.territoryMap ?? [])[y * W + x] ?? 0;
+        if (layerNow === "history" && (s.powerHistory ?? []).length) {
+          const snaps = s.powerHistory;
+          const idx = histRef.current.idx == null
+            ? snaps.length - 1
+            : Math.min(histRef.current.idx, snaps.length - 1);
+          const snap = snaps[idx];
+          if (snap && histRef.current.cacheYear !== snap.year) {
+            histRef.current.cacheYear = snap.year;
+            histRef.current.owners = decodeRle(snap.rle);
+          }
+          ownerId = histRef.current.owners[y * W + x] ?? 0;
+        }
         if (ownerId && biome !== "deep" && biome !== "sea" && layerNow !== "diplomacy") {
           const ownerTribe = tribeMap.get(ownerId);
           const ownerCiv = ownerTribe ? civMap.get(ownerTribe.civId) : undefined;
           const ownerNation = ownerTribe?.stateId != null
             ? (s.states ?? []).find((n) => n.id === ownerTribe.stateId && n.alive)
             : undefined;
+          const heat = (v: number) => v > 62 ? "#e4572e" : v > 42 ? "#f2c14e"
+            : v > 24 ? "#3fe0c5" : v > 10 ? "#2e9be4" : "#5a5f8a";
           const tint = layerNow === "culture"
             ? cultureColor(ownerTribe?.cultureId ?? ownerId)
-            : layerNow === "state"
-              ? ownerNation?.flag.color ?? "#5a5f8a"
-              : layerNow === "era"
-                ? ERA_COLORS[ownerCiv?.eraIdx ?? 0] as string
-                : ownerCiv?.color ?? "#888888";
+            : layerNow === "religion"
+              ? cultureColor(ownerTribe ? (dominantReligionId(ownerTribe) ?? ownerId) : ownerId)
+              : layerNow === "language"
+                ? cultureColor(ownerTribe?.languageId ?? ownerId)
+                : layerNow === "education"
+                  ? heat(ownerTribe?.edu?.literacy ?? 0)
+                  : layerNow === "academia"
+                    ? heat(ownerTribe?.edu?.academia ?? 0)
+                    : layerNow === "state"
+                      ? ownerNation?.flag.color ?? "#5a5f8a"
+                      : layerNow === "era"
+                        ? ERA_COLORS[ownerCiv?.eraIdx ?? 0] as string
+                        : ownerCiv?.color ?? "#888888";
           const alpha = layerNow === "power" || layerNow === "culture" ||
-              layerNow === "state" || layerNow === "era" ? "59"
-            : layerNow === "trade" || layerNow === "density" || layerNow === "city" ? "14"
+              layerNow === "state" || layerNow === "era" ||
+              layerNow === "religion" || layerNow === "language" ||
+              layerNow === "history" ? "59"
+            : layerNow === "education" || layerNow === "academia" ? "4d"
+            : layerNow === "trade" || layerNow === "density" || layerNow === "city" ||
+              layerNow === "wonders" || layerNow === "ruins" ? "14"
             : ownerCiv?.id === selRef.current.selectedCivId ? "2b" : "17";
           ctx.fillStyle = tint + alpha;
           ctx.beginPath();
@@ -839,6 +885,92 @@ export function PlanetMap({ state, selectedCivId, tile, onSelect, focus,
           ctx.textAlign = "center";
           ctx.fillText(label, q.x, q.y - 20);
         }
+      }
+      // ---- religion / language / education / academia labels ----
+      if (layerNow === "religion" || layerNow === "language" ||
+          layerNow === "education" || layerNow === "academia") {
+        for (const tribe of tribeAlive) {
+          const q = project(tribe.x + 0.5, tribe.y + 0.5, 0.04);
+          if (q.z < 0.05) continue;
+          let label = "";
+          if (layerNow === "religion") {
+            const relId = dominantReligionId(tribe);
+            const rel = (s.religions ?? []).find((x) => x.id === relId);
+            const share = relId != null ? (tribe.religionShares?.[relId] ?? 0) : 0;
+            label = rel ? `${rel.symbol} ${rel.name} ${Math.round(share * 100)}%` : "无主导信仰";
+          } else if (layerNow === "language") {
+            const lang = (s.languages ?? []).find((l) => l.id === tribe.languageId);
+            label = lang ? `${lang.name} · ${["口传", "象形", "表意", "音节", "成熟书写"][lang.scriptStage] ?? ""}` : tribe.culture?.language ?? "";
+          } else if (layerNow === "education") {
+            label = `${tribe.cityName} 识字${Math.round(tribe.edu?.literacy ?? 0)}% 入学${Math.round(tribe.edu?.schooling ?? 0)}%`;
+          } else {
+            label = `${tribe.cityName} 学术${Math.round(tribe.edu?.academia ?? 0)} 学者${tribe.edu?.scholars ?? 0}`;
+          }
+          ctx.fillStyle = "rgba(10,12,34,0.74)";
+          ctx.font = "11px sans-serif";
+          const wText = ctx.measureText(label).width + 12;
+          ctx.beginPath();
+          ctx.roundRect(q.x - wText / 2, q.y - 32, wText, 17, 8);
+          ctx.fill();
+          ctx.fillStyle = "rgba(238,240,255,0.96)";
+          ctx.textAlign = "center";
+          ctx.fillText(label, q.x, q.y - 20);
+        }
+      }
+      // ---- wonders (real coordinates; labelled on the wonder layer,
+      // icon-only when zoomed in on other layers to avoid clutter) ----
+      for (const wonder of s.wonders ?? []) {
+        if (wonder.phase === "planning") continue;
+        const showLabel = layerNow === "wonders";
+        if (!showLabel && v.zoom < 1.9) continue;
+        const q = project(wonder.x + 0.5, wonder.y + 0.5, 0.05);
+        if (q.z < 0.05) continue;
+        ctx.font = `${wonder.phase === "done" ? 17 : 13}px sans-serif`;
+        ctx.textAlign = "center";
+        ctx.fillText(WONDER_ICONS[wonder.kind] ?? "✦", q.x, q.y - 8);
+        if (showLabel || v.zoom > 2.4) {
+          ctx.fillStyle = wonder.phase === "done"
+            ? "rgba(242,193,78,0.98)" : "rgba(238,240,255,0.85)";
+          ctx.font = "bold 10px sans-serif";
+          const phaseText = wonder.phase === "done" ? ""
+            : wonder.phase === "building"
+              ? ` 施工${Math.round(wonder.progress / Math.max(wonder.needed, 1) * 100)}%`
+              : wonder.phase === "gathering" ? " 筹料中"
+              : wonder.phase === "repairing" ? " 修复中" : " 遗迹";
+          ctx.fillText(`${wonder.name}${phaseText}`, q.x, q.y - 26);
+          if (showLabel) {
+            ctx.fillStyle = "rgba(200,205,235,0.8)";
+            ctx.font = "9px sans-serif";
+            ctx.fillText(WONDER_LABELS[wonder.kind], q.x, q.y + 4);
+          }
+        }
+      }
+      // ---- heritage ruins & archaeology ----
+      for (const ruin of s.ruins ?? []) {
+        const showLabel = layerNow === "ruins";
+        if (!showLabel && !(ruin.discovered && v.zoom > 2.1)) continue;
+        const q = project(ruin.x + 0.5, ruin.y + 0.5, 0.045);
+        if (q.z < 0.05) continue;
+        ctx.font = "14px sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillText(ruin.discovered ? "🏺" : "❔", q.x, q.y - 6);
+        if (showLabel || v.zoom > 2.6) {
+          ctx.fillStyle = "rgba(238,240,255,0.92)";
+          ctx.font = "bold 10px sans-serif";
+          ctx.fillText(
+            `${ruin.discovered ? ruin.name : "未探索遗迹"}` +
+            `${(ruin.excavation ?? 0) > 0 ? ` 发掘${Math.round(ruin.excavation ?? 0)}%` : ""}`,
+            q.x, q.y - 22);
+        }
+      }
+      if (layerNow === "history" && (s.powerHistory ?? []).length) {
+        const snaps = s.powerHistory;
+        const idx = histRef.current.idx == null ? snaps.length - 1
+          : Math.min(histRef.current.idx, snaps.length - 1);
+        ctx.fillStyle = "rgba(242,193,78,0.95)";
+        ctx.font = "bold 13px sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillText(`${snaps[idx]?.year ?? ""}年势力范围`, sizeRef.current.w / 2, 24);
       }
       for (const hazard of s.hazards ?? []) {
         const q = project(hazard.x + 0.5, hazard.y + 0.5, 0.03);
@@ -1299,7 +1431,7 @@ export function PlanetMap({ state, selectedCivId, tile, onSelect, focus,
         }}
       />
       <div className="absolute bottom-3 left-3 flex flex-col items-start gap-1.5" role="group" aria-label="地图图层">
-        <div className="grid grid-cols-3 gap-1">
+        <div className="grid grid-cols-4 gap-1">
         {LAYERS.map(([key, label]) => (
           <button key={key} type="button" aria-label={`切换到${label}地图图层`}
             aria-pressed={layer === key} onClick={() => setLayer(key)}
@@ -1321,7 +1453,26 @@ export function PlanetMap({ state, selectedCivId, tile, onSelect, focus,
           {layer === "city" && "聚落→村庄→城镇→城市→都城，标签含产业定位"}
           {layer === "density" && "人口密度热力：越红越稠密，数字为实际人口"}
           {layer === "era" && "科技时代分布：颜色与标签为综合判定时代"}
+          {layer === "religion" && "同色为同一主导宗教，标签含信徒占比"}
+          {layer === "language" && "同色为同一语言，标签含文字阶段"}
+          {layer === "education" && "颜色越暖识字率越高，标签含入学率"}
+          {layer === "academia" && "颜色越暖学术水平越高，标签含学者数"}
+          {layer === "wonders" && "奇观真实坐标与施工进度，建成后长久矗立"}
+          {layer === "ruins" && "遗迹与考古进度，未探索者只露痕迹"}
+          {layer === "history" && "拖动下方滑杆回顾历代势力范围"}
         </p>
+        {layer === "history" && (state.powerHistory ?? []).length > 0 && (
+          <div className="w-44 rounded-xl bg-black/50 px-2 py-1.5">
+            <label className="text-[10px] text-white/85" htmlFor="history-year">
+              {(state.powerHistory[Math.min(histIdx ?? state.powerHistory.length - 1, state.powerHistory.length - 1)]?.year ?? state.year)}年
+            </label>
+            <input id="history-year" aria-label="历史势力年份"
+              type="range" min={0} max={state.powerHistory.length - 1}
+              value={Math.min(histIdx ?? state.powerHistory.length - 1, state.powerHistory.length - 1)}
+              onChange={(e) => setHistIdx(Number(e.target.value))}
+              className="w-full" />
+          </div>
+        )}
       </div>
       <div className="absolute right-3 top-14 flex flex-col gap-2">
         <button type="button" aria-label="放大星球" className={btnCls} onClick={() => zoomBy(1.3)}>＋</button>
@@ -1345,7 +1496,7 @@ function drawCity(
   now: number,
 ) {
   const { civ } = city;
-  const era = [0, 1, 3, 4, 5][civ.eraIdx ?? 0] as number; // judged era -> building style
+  const era = [0, 1, 3, 4, 5, 5][civ.eraIdx ?? 0] as number; // judged era -> building style
   const scale = (city.capital ? 1.3 : 0.92) * (0.82 + Math.min(city.pop, 9000) / 9000 * 0.55);
   const u = unit * scale;
   const night = city.night;

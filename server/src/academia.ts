@@ -102,7 +102,7 @@ export function tickAcademiaYear(s: WorldState, r: RngLike, ctx: SimCtx) {
         const prereqMet = def.prereq.every((pre) =>
           ctx.advDefs.some((d) => d.id === pre)
             ? ctx.hasAdv(tribe, pre, 18) : ctx.hasTech(tribe, pre, 18));
-        if (prereqMet) slot.xp += edu.academia * 0.55 + scholars * 1.1;
+        if (prereqMet) slot.xp += edu.academia * 0.34 + scholars * 0.7;
       }
     }
     // library wonder / great library effect is applied in heritage.ts
@@ -153,7 +153,7 @@ function tickResearch(
       id: s.nextId++, tribeId: tribe.id, civId: tribe.civId,
       leaderId: leader.id, leaderName: leader.name,
       techId: target.id, techName: target.name,
-      progress: 0, needed: Math.round(target.threshold * 0.011 + 26),
+      progress: 0, needed: Math.round(target.threshold * 0.016 + 40),
       fundingSpent: 0, startedYear: s.year,
       status: "active" as const, wrongTheory: false,
       note: `${leader.name}在${tribe.cityName}主持对${target.name}的系统研究`,
@@ -263,9 +263,6 @@ function tickResearch(
       ctx.addEvent(s, "科技", `${tribe.name}通过系统研究掌握${project.techName}`,
         `${project.leaderName}主持的研究历经${s.year - project.startedYear}年、耗资约${Math.round(project.fundingSpent)}，终于攻克${project.techName}。${def?.desc ?? ""}成果经著作与学生向外传播。`,
         tribe.civId, { tribeId: tribe.id, residentId: leader.id, entityKind: "research", entityId: project.id });
-      pushArchive(s, "科技", `${project.techName}研究成功`,
-        `${s.year}年，${project.leaderName}在${tribe.cityName}主持的${project.techName}研究成功（${project.startedYear}年启动，耗资约${Math.round(project.fundingSpent)}${project.wrongTheory ? "，途中曾推翻错误理论" : ""}）。`,
-        { civId: tribe.civId, tribeId: tribe.id, residentId: leader.id, entityKind: "research", entityId: project.id });
       // a corrected wrong theory becomes a revised school
       const refuted = (s.thoughtSchools ?? []).find((x) =>
         x.tribeId === tribe.id && x.status === "refuted");
@@ -322,9 +319,6 @@ function tickSchools(
     ctx.addEvent(s, "教育", `${school.name}在${tribe.cityName}创立`,
       `${founder.name}聚徒讲学，提出${field}理论：「${theory}」。学生、著作与辩论将把这一学派带向远方。`,
       tribe.civId, { tribeId: tribe.id, residentId: founder.id, entityKind: "school", entityId: school.id });
-    pushArchive(s, "教育", `${school.name}创立`,
-      `${s.year}年，${founder.name}在${tribe.cityName}创立${field}学派。理论：${theory}。`,
-      { civId: tribe.civId, tribeId: tribe.id, residentId: founder.id, entityKind: "school", entityId: school.id });
   }
   for (const school of s.thoughtSchools ?? []) {
     const tribe = ctx.tribeById(s, school.tribeId);
@@ -403,8 +397,8 @@ function tickWorks(
         .includes(p.job) &&
       ((p.pers?.curious ?? 50) > 56 || (p.fame ?? 0) > 26));
     if (!candidates.length) continue;
-    const pCreate = clamp(0.028 + literacy / 620 +
-      (tribe.edu?.academia ?? 0) / 900 +
+    const pCreate = clamp(0.016 + literacy / 900 +
+      (tribe.edu?.academia ?? 0) / 1300 +
       ((tribe.urban?.buildings.library ?? 0) + (tribe.urban?.buildings.academy ?? 0)) * 0.02,
       0, 0.3);
     if (!r.chance(pCreate)) continue;
@@ -456,31 +450,32 @@ function tickWorks(
     ctx.addEvent(s, "文化", `${author.name}完成${WORK_KIND_LABELS[kind]}${work.title}`,
       `${background}。这部${WORK_KIND_LABELS[kind]}以${lang?.name ?? "本地语言"}${written ? "写就" : "呈现"}，在${tribe.cityName}被珍藏传阅。`,
       tribe.civId, { tribeId: tribe.id, residentId: author.id, entityKind: "work", entityId: work.id });
-    pushArchive(s, "文化", `${work.title}诞生`,
-      `${s.year}年，${author.name}（${tribe.name}）完成${WORK_KIND_LABELS[kind]}${work.title}。${background}。`,
-      { civId: tribe.civId, tribeId: tribe.id, residentId: author.id, entityKind: "work", entityId: work.id });
   }
 
   // copying, spread, decay, loss — works outlive their authors
+  const scribeCounts = new Map<number, number>();
+  for (const t of tribes) {
+    scribeCounts.set(t.id, ctx.members(s, t.id)
+      .filter((p) => ["scribe", "teacher", "scholar", "priest"].includes(p.job)).length);
+  }
   for (const work of s.works) {
     if (work.status === "lost") continue;
     const home = ctx.tribeById(s, work.locationTribeIds[0] ?? work.tribeId);
     const printing = home ? ctx.hasAdv(home, "printing") : false;
     const paper = home ? ctx.hasAdv(home, "paper") : false;
     work.condition = clamp(work.condition -
-      (printing || paper ? 0.24 : 0.55) -
-      (home?.envFx?.hazard ? 2.6 : 0), 0, 100);
+      (printing || paper ? 0.5 : 1.05) -
+      (home?.envFx?.hazard ? 3.4 : 0), 0, 100);
     if (home?.alive && (home.edu?.literacy ?? 0) > 9) {
-      const scribes = ctx.members(s, home.id)
-        .filter((p) => ["scribe", "teacher", "scholar", "priest"].includes(p.job)).length;
+      const scribes = scribeCounts.get(home.id) ?? 0;
       const copyCost = printing ? 1 : paper ? 3 : 6;
       const copyKind = paper || printing ? "wood" : "hide";
       if (scribes > 0 && home.store[copyKind] > copyCost + 8 &&
-          r.chance(clamp(0.05 + scribes * 0.03 + (printing ? 0.24 : 0), 0, 0.55))) {
+          r.chance(clamp(0.018 + scribes * 0.014 + (printing ? 0.2 : 0), 0, 0.5))) {
         home.store[copyKind] -= copyCost;
         work.copies += printing ? r.int(4, 14) : 1;
         work.status = "copied";
-        work.condition = clamp(work.condition + 7, 0, 100);
+        work.condition = clamp(work.condition + 4, 0, 100);
         work.influence = clamp(work.influence + (printing ? 2.4 : 0.9), 0, 100);
         // a copy travels with merchants to a partner tribe
         const partners = (s.routes ?? [])
@@ -517,7 +512,7 @@ function tickWorks(
         t.culture.cohesion = clamp(t.culture.cohesion + 0.06, 5, 100);
       }
     }
-    if (work.condition <= 4 && work.copies <= 1) {
+    if (work.condition <= 4 && work.copies <= 2) {
       work.status = "lost";
       histPush(work.history, `${s.year}年，最后的抄本损毁或下落不明`);
       ctx.addEvent(s, "文化", `${work.title}失传了`,

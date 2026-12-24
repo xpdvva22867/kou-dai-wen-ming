@@ -16,6 +16,7 @@ import {
   type WorldState,
 } from "../../server/src/sim";
 import { SocietyPanel, wealthOf } from "./SocietyPanel";
+import { EncyclopediaPanel } from "./EncyclopediaPanel";
 import { StatePanel } from "./StatePanel";
 import { ObservePanel } from "./ObservePanel";
 import { PlanetMap, type FocusTarget } from "./PlanetMap";
@@ -133,7 +134,7 @@ export function App() {
   });
 
   return (
-    <div className="flex h-dvh flex-col overflow-hidden bg-[var(--bg)] text-[var(--text)]">
+    <div className="flex h-dvh-safe flex-col overflow-hidden bg-[var(--bg)] text-[var(--text)]">
       <SafeAreaTopScrim backgroundColor="var(--bg)" />
       {/* header */}
       <header className="z-20 border-b border-[var(--border)] bg-[#12163a]/95 px-3 pb-2 pt-1 backdrop-blur">
@@ -152,6 +153,8 @@ export function App() {
             <span className="hidden sm:inline">原始科技 <b className="text-[var(--teal)]">
               {Math.max(0, ...(state.tribes ?? []).filter((t) => t.alive).map((t) =>
                 TECH_DEFS.filter((d) => (t.techs[d.id]?.m ?? 0) >= 22).length))}/12</b></span>
+            <span className="hidden md:inline">宗教 <b className="text-[var(--text)]">{(state.religions ?? []).filter((x) => x.alive).length}</b></span>
+            <span className="hidden md:inline">奇观 <b className="text-[var(--accent)]">{(state.wonders ?? []).filter((w) => w.phase === "done").length}</b></span>
             <span>造物主传说 <b className="text-[var(--accent)]">{Math.round(state.creatorMyth)}%</b></span>
             <span className="hidden sm:inline">气候 <b className="text-[var(--text)]">
               {state.climate > 0.25 ? "温暖期" : state.climate < -0.25 ? "寒冷期" : "温和"}</b></span>
@@ -318,6 +321,23 @@ export function App() {
                   · {tileOwnerTribe.urban?.industry}
                 </p>
               )}
+              {(() => {
+                const wonder = (state.wonders ?? []).find((w) =>
+                  Math.abs(w.x - tile.x) <= 1 && Math.abs(w.y - tile.y) <= 1);
+                const ruin = (state.ruins ?? []).find((x) =>
+                  Math.abs(x.x - tile.x) <= 1 && Math.abs(x.y - tile.y) <= 1);
+                return (<>
+                  {wonder && <p className="mt-1 text-xs text-[var(--accent)]">
+                    奇观：{wonder.name}（{wonder.builderName}主持，{wonder.startedYear}年立项
+                    {wonder.completedYear ? `，${wonder.completedYear}年建成` : ""}，完好度{Math.round(wonder.condition)}%）
+                  </p>}
+                  {ruin && <p className="mt-1 text-xs text-[var(--dim)]">
+                    遗迹：{ruin.discovered
+                      ? `${ruin.name}（源于${ruin.originName ?? "远古文明"}，发掘${Math.round(ruin.excavation ?? 0)}%）`
+                      : "未探索的遗迹痕迹"}
+                  </p>}
+                </>);
+              })()}
               {tileNodes.length > 0 && (
                 <p className="mt-1 text-xs text-[var(--dim)]">
                   已知资源：{tileNodes.map((n) =>
@@ -400,7 +420,14 @@ export function App() {
                 onSelect={(id) => setSelectedCivId(id)} onLocate={locate}
                 onTribe={(id) => { setSelectedTribeId(id); setTab("tribes"); }} />
             )}
-            {tab === "history" && <HistoryPanel state={state} />}
+            {tab === "history" && (
+              <EncyclopediaPanel state={state}
+                onTribe={(id) => { setSelectedTribeId(id); setTab("tribes"); }}
+                onResident={(id) => { setSelectedResidentId(id); setTab("people"); }}
+                onState={(id) => { setSelectedStateId(id); setTab("states"); }}
+                onLocate={locate}
+                legacy={<HistoryPanel state={state} />} />
+            )}
             {tab === "god" && (
               <GodPanel state={state} selectedId={selectedCiv?.id ?? null}
                 onSelect={(id) => setSelectedCivId(id)} god={god} busy={busy} hasTile={!!tile} />
@@ -425,7 +452,7 @@ export function App() {
           {([
             ["map", "🗺 地图"], ["tribes", "🏕 部落"], ["people", "👥 居民"],
             ["society", "🧬 社会"], ["observe", "🔭 观察"], ["states", "👑 国家"],
-            ["civs", "♜ 文明"], ["history", "📜 历史"],
+            ["civs", "♜ 文明"], ["history", "📚 百科"],
             ["god", "✦ 神明"], ["world", "🌍 世界"],
           ] as [Tab, string][]).map(([t, label]) => (
             <button key={t} type="button" aria-label={label} aria-pressed={tab === t}
@@ -663,7 +690,24 @@ function TribesPanel({ state, selectedId, onSelect, onLocate, onResident }: {
             <Bar label="文化凝聚" value={tribe.culture?.cohesion ?? 50} color="#3fe0c5" />
             <Bar label="财富分化" value={(tribe.inequality ?? 0) * 100} color="#fb923c" />
             <Bar label="交换活跃" value={tribe.market ?? 0} color="#38bdf8" />
+            <Bar label="识字率" value={tribe.edu?.literacy ?? 0} color="#a78bfa" />
+            <Bar label="入学率" value={tribe.edu?.schooling ?? 0} color="#38bdf8" />
+            <Bar label="学术水平" value={tribe.edu?.academia ?? 0} color="#f2c14e" />
           </div>
+          {Object.keys(tribe.religionShares ?? {}).length > 0 && (
+            <p className="mt-2 text-sm leading-relaxed">
+              信仰构成：{Object.entries(tribe.religionShares ?? {})
+                .sort((a, b) => b[1] - a[1]).slice(0, 4)
+                .map(([id, share]) => {
+                  const rel = (state.religions ?? []).find((x) => x.id === Number(id));
+                  return rel ? `${rel.name} ${Math.round(share * 100)}%` : "";
+                }).filter(Boolean).join(" · ")}
+              {(() => {
+                const lang = (state.languages ?? []).find((l) => l.id === tribe.languageId);
+                return lang ? <>；语言<b>{lang.name}</b></> : null;
+              })()}
+            </p>
+          )}
           <p className="mt-2 text-sm leading-relaxed">
             实行<b>{GOV_LABELS[tribe.gov ?? "election"]}</b>，物资「{tribe.distribution ?? "均分共享"}」；
             长老{(tribe.elders ?? []).length}人{tribe.heirId ? "，继承人已确立" : ""}。

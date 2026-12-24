@@ -53,7 +53,7 @@ export interface ArchiveHost {
  *  capped at 500 years by the action layer; even a busy world writes far
  *  fewer than this many archive entries in 500 years, and the queue is
  *  flushed to the database after every action. */
-export const MAX_PENDING_ARCHIVE = 20000;
+export const MAX_PENDING_ARCHIVE = 80000;
 
 export function pushArchive(
   s: ArchiveHost, kind: string, title: string, body: string, ids: ArchiveIds = {},
