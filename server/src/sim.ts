@@ -13,7 +13,7 @@ export const H = 46;
 export const ERAS = [
   "原始时代", "新石器时代", "青铜时代", "铁器时代", "古典文明时代",
 ] as const;
-export const ERA_SCORE = [0, 30, 48, 64, 80]; // composite score thresholds
+export const ERA_SCORE = [0, 32, 52, 68, 82]; // composite score thresholds
 export const ERA_TECH = ERA_SCORE;
 
 const INVENTIONS: Record<number, string[]> = {
@@ -610,8 +610,8 @@ function makeResident(
 const NODE_SPEC: Record<NodeKind, { cap: number; regen: number }> = {
   food: { cap: 2600, regen: 175 }, game: { cap: 1900, regen: 100 },
   fish: { cap: 2300, regen: 155 }, water: { cap: 9500, regen: 1700 },
-  wood: { cap: 4300, regen: 95 }, stone: { cap: 6500, regen: 11 },
-  ore: { cap: 2800, regen: 4 },
+  wood: { cap: 4300, regen: 95 }, stone: { cap: 6500, regen: 30 },
+  ore: { cap: 3400, regen: 34 },
 };
 function addNode(s: WorldState, r: Rng, x: number, y: number, kind: NodeKind, known: boolean) {
   if (s.nodes.some((nd) => nd.x === x && nd.y === y && nd.kind === kind)) return;
@@ -666,6 +666,23 @@ function generateNodes(s: WorldState, r: Rng) {
         if (d < bestD) { bestD = d; best = { x, y }; }
       }
       if (best) addNode(s, r, best.x, best.y, w.kind, true);
+    }
+    // every founding land hides at least one reachable ore vein
+    if (!s.nodes.some((nd) => nd.kind === "ore" && distW(civ.x, civ.y, nd.x, nd.y) <= 10)) {
+      let best: { x: number; y: number } | null = null, bestD = 99;
+      for (let dy = -12; dy <= 12; dy++) for (let dx = -12; dx <= 12; dx++) {
+        const x = ((civ.x + dx) % W + W) % W, y = civ.y + dy;
+        if (y < 1 || y >= H - 1) continue;
+        const b = biomeAt(s, x, y);
+        if (b !== "hill" && b !== "mountain") continue;
+        const d = Math.hypot(dx, dy);
+        if (d < bestD) { bestD = d; best = { x, y }; }
+      }
+      if (!best) {
+        // a vein under the grassland itself, found by the first diggers
+        best = { x: ((civ.x + 3) % W + W) % W, y: clamp(civ.y + 2, 2, H - 3) };
+      }
+      addNode(s, r, best.x, best.y, "ore", false);
     }
     // coastal camps get a fishery
     const coast = [[1, 0], [-1, 0], [0, 1], [0, -1], [2, 0], [-2, 0], [0, 2], [0, -2]].some(([dx, dy]) => {
@@ -1020,7 +1037,7 @@ function storeCapacity(tribe: Tribe, pop: number): Record<ResourceKind, number> 
     wood: pop * 1.5 + tribe.buildings.storage * 260 + 100,
     stone: pop * 1.1 + tribe.buildings.storage * 220 + 80,
     hide: pop * 0.55 + 60,
-    ore: pop * 0.4 + 50,
+    ore: pop * 0.95 + 90,
   };
 }
 function deposit(tribe: Tribe, pop: number, kind: ResourceKind, amount: number) {
@@ -1092,7 +1109,7 @@ function gainPractice(s: WorldState, tribe: Tribe, p: Resident, action: ActionKi
     const def = ADV_TECH_DEFS.find((t) => t.id === techId);
     if (!def || !advPrereqMet(tribe, def)) continue;
     const schoolBonus = 1 + (tribe.urban?.buildings.school ?? 0) * 0.22;
-    slot.xp += amount * need * 0.62 * (0.4 + p.skills[skill] / 110) *
+    slot.xp += amount * need * 0.34 * (0.4 + p.skills[skill] / 110) *
       (hasAdv(tribe, techId) ? 0.2 : 1) * schoolBonus;
   }
 }
@@ -1227,8 +1244,8 @@ function tickTribeSeason(s: WorldState, r: Rng, tribe: Tribe) {
     wood: nodesByKind.wood.length ? 0.32 + (project ? 0.85 : 0.22) + (winter ? 0.55 : 0) : 0,
     stone: nodesByKind.stone.length ? 0.2 + (project ? 0.45 : 0.12) : 0,
     ore: nodesByKind.ore.length && (hasTech(tribe, "stoneTools") || eraOf(civ?.tech ?? 0) >= 2)
-      ? 0.22 + (hasAdv(tribe, "bronze") || (tribe.advTechs?.bronze?.xp ?? 0) > 900 ? 0.55 : 0) +
-        (tribe.stateId != null ? 0.3 : 0) + (tribe.urban?.project?.kind === "wall" ? 0.2 : 0) : 0,
+      ? 0.34 + (hasAdv(tribe, "bronze") || (tribe.advTechs?.bronze?.xp ?? 0) > 1200 ? 0.85 : 0) +
+        (tribe.stateId != null ? 0.45 : 0) + (tribe.urban?.project?.kind === "wall" ? 0.2 : 0) : 0,
     build: project || tribe.urban?.project
       ? 0.95 + clamp(1 - housingCap / Math.max(pop, 1), 0, 1) * 1.25 +
         (tribe.urban?.project?.phase === "build" ? 0.8 : 0) : 0.1,
@@ -1349,7 +1366,7 @@ function tickTribeSeason(s: WorldState, r: Rng, tribe: Tribe) {
         const travel = clamp(1 - dist * 0.045, 0.42, 1);
         const abundance = clamp(node.amount / Math.max(node.capacity, 1) * 1.5, 0.18, 1);
         const base: Partial<Record<ActionKind, number>> = {
-          gather: 8.2, hunt: 9.4, fish: 8.8, water: 15, wood: 6.4, stone: 5.2, ore: 3.6,
+          gather: 8.2, hunt: 9.4, fish: 8.8, water: 15, wood: 6.4, stone: 3.9, ore: 2.2,
         };
         let yieldAmt = (base[action] ?? 5) * eff * travel * abundance *
           ((seasonYield[action]?.[season] ?? 1)) * r.range(0.78, 1.24) *
@@ -1397,8 +1414,11 @@ function tickTribeSeason(s: WorldState, r: Rng, tribe: Tribe) {
       const useStone = Math.min(tribe.store.stone, 0.55 * p.n);
       const useWood = Math.min(tribe.store.wood, 0.7 * p.n);
       const useHide = Math.min(tribe.store.hide, 0.4 * p.n);
+      const useOre = hasAdv(tribe, "bronze")
+        ? Math.min(tribe.store.ore, 0.34 * p.n) : 0;
       tribe.store.stone -= useStone; tribe.store.wood -= useWood; tribe.store.hide -= useHide;
-      const made = (useStone + useWood) * (0.5 + skill / 90);
+      tribe.store.ore -= useOre;
+      const made = (useStone + useWood + useOre * 2.1) * (0.5 + skill / 90);
       tribe.tools = clamp(tribe.tools + made * 0.85, 0, 100);
       tribe.clothing = clamp(tribe.clothing + useHide * (hasTech(tribe, "hideWorking") ? 2.6 : 1.1), 0, 100);
       // part of the artisan's output becomes personal valuables (beads,
@@ -4760,18 +4780,18 @@ export interface AdvTechDef {
   prereq: string[]; weight: number; desc: string;
 }
 export const ADV_TECH_DEFS: AdvTechDef[] = [
-  { id: "bronze", name: "冶铜术", domain: "craft", threshold: 2600, prereq: ["pottery", "stoneTools"], weight: 9, desc: "铜锡合炼成青铜，工具、武器与礼器全面升级，金属货币成为可能。" },
-  { id: "writing", name: "文字", domain: "social", threshold: 2400, prereq: ["language"], weight: 9, desc: "账目、律法与史诗被刻写下来，知识不再随人死去，官署与学校有了根基。" },
-  { id: "wheel", name: "车轮与道路", domain: "build", threshold: 2000, prereq: ["woodTools", "domestication"], weight: 6, desc: "车轮与驮畜让商队走得更远、载得更多，道路把聚落连成网络。" },
-  { id: "irrigation", name: "灌溉", domain: "farm", threshold: 2200, prereq: ["agriculture"], weight: 7, desc: "沟渠引水入田，收成不再完全看天，干旱的打击被削弱。" },
-  { id: "masonry", name: "石造建筑", domain: "build", threshold: 2400, prereq: ["stoneTools", "hut"], weight: 7, desc: "石墙、石基与拱券让城墙、官署与神庙拔地而起。" },
-  { id: "sailing", name: "航海术", domain: "explore", threshold: 2000, prereq: ["woodTools", "fishing"], weight: 6, desc: "帆船与星图打开海路，港口成为财富与消息的门户。" },
-  { id: "medicine", name: "医学", domain: "social", threshold: 2200, prereq: ["pottery"], weight: 6, desc: "草药、接骨与隔离之法被系统记录，医馆能真正挽回生命。" },
-  { id: "astronomy", name: "历法与天文", domain: "craft", threshold: 2600, prereq: ["agriculture", "language"], weight: 6, desc: "观星定历，播种与祭祀有了准确的日子，文化凝聚力提升。" },
-  { id: "philosophy", name: "哲学与学派", domain: "social", threshold: 3000, prereq: ["writing"], weight: 7, desc: "学者们追问世界与人生的秩序，思想成为可传承的力量。" },
-  { id: "iron", name: "冶铁术", domain: "craft", threshold: 4200, prereq: ["bronze"], weight: 11, desc: "铁器比青铜更硬更廉价，农具、兵器与工具迎来革命。" },
-  { id: "coinage", name: "铸币术", domain: "craft", threshold: 2000, prereq: ["bronze"], weight: 6, desc: "统一形制的铸币让税收、工资与远距离贸易精确结算。" },
-  { id: "lawcode", name: "成文法典", domain: "social", threshold: 2600, prereq: ["writing"], weight: 7, desc: "律法刻上石碑公之于众，司法从首领的裁量变成制度。" },
+  { id: "bronze", name: "冶铜术", domain: "craft", threshold: 3500, prereq: ["pottery", "stoneTools"], weight: 9, desc: "铜锡合炼成青铜，工具、武器与礼器全面升级，金属货币成为可能。" },
+  { id: "writing", name: "文字", domain: "social", threshold: 3300, prereq: ["language"], weight: 9, desc: "账目、律法与史诗被刻写下来，知识不再随人死去，官署与学校有了根基。" },
+  { id: "wheel", name: "车轮与道路", domain: "build", threshold: 2700, prereq: ["woodTools", "domestication"], weight: 6, desc: "车轮与驮畜让商队走得更远、载得更多，道路把聚落连成网络。" },
+  { id: "irrigation", name: "灌溉", domain: "farm", threshold: 3000, prereq: ["agriculture"], weight: 7, desc: "沟渠引水入田，收成不再完全看天，干旱的打击被削弱。" },
+  { id: "masonry", name: "石造建筑", domain: "build", threshold: 3200, prereq: ["stoneTools", "hut"], weight: 7, desc: "石墙、石基与拱券让城墙、官署与神庙拔地而起。" },
+  { id: "sailing", name: "航海术", domain: "explore", threshold: 2700, prereq: ["woodTools", "fishing"], weight: 6, desc: "帆船与星图打开海路，港口成为财富与消息的门户。" },
+  { id: "medicine", name: "医学", domain: "social", threshold: 3000, prereq: ["pottery"], weight: 6, desc: "草药、接骨与隔离之法被系统记录，医馆能真正挽回生命。" },
+  { id: "astronomy", name: "历法与天文", domain: "craft", threshold: 3900, prereq: ["agriculture", "language"], weight: 6, desc: "观星定历，播种与祭祀有了准确的日子，文化凝聚力提升。" },
+  { id: "philosophy", name: "哲学与学派", domain: "social", threshold: 5400, prereq: ["writing"], weight: 7, desc: "学者们追问世界与人生的秩序，思想成为可传承的力量。" },
+  { id: "iron", name: "冶铁术", domain: "craft", threshold: 6800, prereq: ["bronze"], weight: 11, desc: "铁器比青铜更硬更廉价，农具、兵器与工具迎来革命。" },
+  { id: "coinage", name: "铸币术", domain: "craft", threshold: 3100, prereq: ["bronze"], weight: 6, desc: "统一形制的铸币让税收、工资与远距离贸易精确结算。" },
+  { id: "lawcode", name: "成文法典", domain: "social", threshold: 4400, prereq: ["writing"], weight: 7, desc: "律法刻上石碑公之于众，司法从首领的裁量变成制度。" },
 ];
 export const advTechName = (id: string) =>
   ADV_TECH_DEFS.find((t) => t.id === id)?.name ?? techName(id);
@@ -4811,17 +4831,17 @@ interface BuildingDef {
   desc: string;
 }
 const BUILDING_DEFS: Record<BuildingKind, BuildingDef> = {
-  housing: { cost: { wood: 42, stone: 10, hide: 4 }, labor: 90, prereq: ["hut"], minTier: 0, desc: "成排的坚固住宅，容纳更多家庭" },
-  granary: { cost: { wood: 36, stone: 16 }, labor: 100, prereq: ["storage"], minTier: 1, desc: "国家储备与赈灾粮的归宿" },
-  workshop: { cost: { wood: 30, stone: 22, ore: 5 }, labor: 110, prereq: ["stoneTools"], minTier: 1, desc: "工匠聚集，工具与器物产量提升" },
-  market: { cost: { wood: 30, hide: 8 }, labor: 90, prereq: [], minTier: 1, desc: "固定市集，商队与价格在此汇聚" },
-  road: { cost: { stone: 26, wood: 10 }, labor: 120, prereq: [], minTier: 1, desc: "驿道连接聚落，运输与商队加速" },
-  wall: { cost: { stone: 95, wood: 22 }, labor: 260, prereq: ["stoneTools"], minTier: 2, desc: "城墙守护居民与仓库" },
-  school: { cost: { wood: 46, hide: 6 }, labor: 130, prereq: ["language"], minTier: 1, desc: "孩童与学徒在此系统学习技艺" },
-  hospital: { cost: { wood: 36, hide: 10 }, labor: 120, prereq: ["pottery"], minTier: 1, desc: "医者集中照料病人与产妇" },
-  port: { cost: { wood: 62, stone: 20 }, labor: 180, prereq: ["fishing"], minTier: 1, desc: "码头与船坞，海路贸易的门户" },
-  admin: { cost: { wood: 52, stone: 38 }, labor: 190, prereq: [], minTier: 2, desc: "官员办公、档案与税收的中枢" },
-  temple: { cost: { stone: 62, wood: 26 }, labor: 210, prereq: ["fire"], minTier: 2, desc: "祭祀与庆典的中心，凝聚人心" },
+  housing: { cost: { wood: 42, stone: 10, hide: 4 }, labor: 171, prereq: ["hut"], minTier: 0, desc: "成排的坚固住宅，容纳更多家庭" },
+  granary: { cost: { wood: 36, stone: 16 }, labor: 190, prereq: ["storage"], minTier: 1, desc: "国家储备与赈灾粮的归宿" },
+  workshop: { cost: { wood: 30, stone: 22, ore: 5 }, labor: 209, prereq: ["stoneTools"], minTier: 1, desc: "工匠聚集，工具与器物产量提升" },
+  market: { cost: { wood: 30, hide: 8 }, labor: 171, prereq: [], minTier: 1, desc: "固定市集，商队与价格在此汇聚" },
+  road: { cost: { stone: 26, wood: 10 }, labor: 228, prereq: [], minTier: 1, desc: "驿道连接聚落，运输与商队加速" },
+  wall: { cost: { stone: 95, wood: 22 }, labor: 494, prereq: ["stoneTools"], minTier: 2, desc: "城墙守护居民与仓库" },
+  school: { cost: { wood: 46, hide: 6 }, labor: 247, prereq: ["language"], minTier: 1, desc: "孩童与学徒在此系统学习技艺" },
+  hospital: { cost: { wood: 36, hide: 10 }, labor: 228, prereq: ["pottery"], minTier: 1, desc: "医者集中照料病人与产妇" },
+  port: { cost: { wood: 62, stone: 20 }, labor: 342, prereq: ["fishing"], minTier: 1, desc: "码头与船坞，海路贸易的门户" },
+  admin: { cost: { wood: 52, stone: 38 }, labor: 361, prereq: [], minTier: 2, desc: "官员办公、档案与税收的中枢" },
+  temple: { cost: { stone: 62, wood: 26 }, labor: 399, prereq: ["fire"], minTier: 2, desc: "祭祀与庆典的中心，凝聚人心" },
 };
 
 export interface UrbanProject {
@@ -4975,6 +4995,8 @@ function detachTribeFromState(s: WorldState, tribe: Tribe, _reason: string) {
  *  buildings that actually stand, era scores from current conditions. The
  *  world, its people and its history are preserved. */
 function ensureStateLayer(s: WorldState, r?: Rng): boolean {
+  if ((s.stateVersion ?? 0) >= 1 && Array.isArray(s.states) &&
+      Array.isArray(s.chronicle)) return false; // new tribes are born migrated
   if (!Array.isArray(s.states)) s.states = [];
   if (!Array.isArray(s.stateRelations)) s.stateRelations = [];
   if (!Array.isArray(s.federations)) s.federations = [];
@@ -5064,11 +5086,11 @@ function checkAdvTechDiscovery(s: WorldState, tribe: Tribe, members: Resident[])
     if (slot.m >= 22 || slot.xp < def.threshold) continue;
     if (!advPrereqMet(tribe, def)) continue;
     // physical possibility here, as with primitive techs
-    if (def.id === "bronze" && tribe.store.ore < 2 &&
-        !nearestNodes(s, tribe, "ore", 11).length) continue;
+    if (def.id === "bronze" && tribe.store.ore < 1 &&
+        !nearestNodes(s, tribe, "ore", 15).length) continue;
     if (def.id === "sailing" && !nearestNodes(s, tribe, "fish", 9).length) continue;
     if (def.id === "irrigation" && tribe.buildings.farms === 0) continue;
-    if (def.id === "coinage" && tribe.store.ore < 4) continue;
+    if (def.id === "coinage" && tribe.store.ore < 2) continue;
     const discoverer = [...members.filter((p) => p.age >= 14)].sort((a, b) =>
       (b.skills[def.domain] + (b.pers?.curious ?? 50) * 0.34 + (b.pers?.wise ?? 50) * 0.24) -
       (a.skills[def.domain] + (a.pers?.curious ?? 50) * 0.34 + (a.pers?.wise ?? 50) * 0.24))[0];
@@ -5187,9 +5209,9 @@ function updateUrban(s: WorldState, tribe: Tribe) {
 function buildingCap(tribe: Tribe, kind: BuildingKind, pop: number): number {
   const tier = tribe.urban?.tier ?? 0;
   switch (kind) {
-    case "housing": return Math.ceil(pop / 85) + 1;
+    case "housing": return Math.ceil(pop / 115) + 1;
     case "road": return 1 + tier;
-    case "market": case "workshop": case "granary": return 1 + Math.floor(tier / 2) + (pop > 420 ? 1 : 0);
+    case "market": case "workshop": case "granary": return 1 + Math.floor(tier / 3) + (pop > 470 ? 1 : 0);
     case "school": case "hospital": return 1 + (tier >= 3 ? 1 : 0);
     default: return 1;
   }
@@ -5212,7 +5234,7 @@ function chooseUrbanProject(s: WorldState, tribe: Tribe, pop: number): BuildingK
     ["temple", (tribe.culture?.cohesion ?? 50) > 52 && pop > 290 ? 40 : 8],
     ["port", coastalTribe(s, tribe) && (tribe.market ?? 0) > 24 ? 60 : 0],
   ];
-  let best: BuildingKind | null = null, bestScore = 34;
+  let best: BuildingKind | null = null, bestScore = 41;
   for (const [kind, score] of needs) {
     const def = BUILDING_DEFS[kind];
     if ((u.buildings[kind] ?? 0) >= buildingCap(tribe, kind, pop)) continue;
@@ -5293,7 +5315,7 @@ function tickUrbanSeason(s: WorldState, r: Rng, tribe: Tribe) {
     return;
   }
   // build phase: builder labour, administration and tools decide the pace
-  const pace = Math.max(1.2, builders * 2.5) *
+  const pace = Math.max(1.0, builders * 1.45) *
     (1 + (u.buildings.admin ?? 0) * 0.12 + tribe.tools / 320) *
     (tribe.envFx?.hazard ? 0.55 : 1);
   proj.progress += pace;
@@ -5330,7 +5352,7 @@ export function readinessOf(s: WorldState, tribes: Tribe[]): Readiness {
   const tradeTrips = (s.routes ?? []).filter((rt) =>
     tribes.some((t) => t.id === rt.a || t.id === rt.b))
     .reduce((a, rt) => a + rt.trips, 0);
-  const econ = clamp(storeValue / Math.max(popCount, 1) / 14 * 60 +
+  const econ = clamp(storeValue / Math.max(popCount, 1) / 19 * 58 +
     marketAvg * 0.3 + Math.min(12, tradeTrips * 0.7), 0, 100);
   const landCells = tribes.reduce((a, t) => a + (t.landCells ?? 0), 0);
   const land = clamp(landCells / 4.1, 0, 100);
@@ -5344,8 +5366,8 @@ export function readinessOf(s: WorldState, tribes: Tribe[]): Readiness {
     TECH_DEFS.reduce((a, d) => a + (t.techs[d.id]?.m ?? 0), 0) / TECH_DEFS.length));
   const tech = clamp(primMast * 0.62 + Math.max(0, ...tribes.map(advMasteryScore)) * 0.55, 0, 100);
   const total = pop * 0.24 + econ * 0.2 + land * 0.16 + gov * 0.18 + tech * 0.22;
-  const qualifies = popCount >= 300 && total >= 57 &&
-    pop >= 40 && econ >= 40 && land >= 36 && gov >= 42 && tech >= 40;
+  const qualifies = popCount >= 300 && total >= 59 &&
+    pop >= 40 && econ >= 40 && land >= 36 && gov >= 42 && tech >= 44;
   return { pop, econ, land, gov, tech, total, popCount, qualifies };
 }
 
@@ -5610,7 +5632,7 @@ function tickFormation(s: WorldState, r: Rng) {
     if (formed.has(cand.dominant.id) || cand.dominant.stateId != null) continue;
     if (cand.readiness.qualifies) {
       cand.dominant.stateStreak = (cand.dominant.stateStreak ?? 0) + 1;
-      if (cand.dominant.stateStreak >= 3 &&
+      if (cand.dominant.stateStreak >= 4 &&
           cand.tribes.every((t) => t.stateId == null && !formed.has(t.id))) {
         const nation = foundState(s, r, cand.tribes, cand.readiness);
         for (const id of nation.tribeIds) formed.add(id);
@@ -5754,9 +5776,9 @@ function tickEconomy(s: WorldState, r: Rng, n: Nation) {
     nationHistory(n, `${s.year}年商品货币${n.currencyName}通行`);
   }
   if (n.currencyKind === "commodity" && hasAdv(capital, "bronze") &&
-      (n.reserves.ore + tribes.reduce((a, t) => a + t.store.ore, 0)) >= 46) {
+      (n.reserves.ore + tribes.reduce((a, t) => a + t.store.ore, 0)) >= 14) {
     // minting consumes real ore from reserves and member stores
-    let oreNeeded = 42;
+    let oreNeeded = 14;
     const fromReserves = Math.min(n.reserves.ore, oreNeeded);
     n.reserves.ore -= fromReserves;
     oreNeeded -= fromReserves;
@@ -5766,7 +5788,7 @@ function tickEconomy(s: WorldState, r: Rng, n: Nation) {
       t.store.ore -= take;
       oreNeeded -= take;
     }
-    const minted = Math.round((42 - oreNeeded) * 16);
+    const minted = Math.round((14 - oreNeeded) * 16);
     n.currencyKind = "metal";
     const root = n.name.replace(/(王国|城邦|共和国|议会国|联盟)$/, "");
     n.currencyName = `${root}币`;
@@ -5794,17 +5816,19 @@ function tickEconomy(s: WorldState, r: Rng, n: Nation) {
     (n.currencyKind === "metal" ? 0.12 : n.currencyKind === "commodity" ? 0.06 : 0) -
     Math.max(0, n.pop - 900) / 9000, 0.3, 1.12);
   let incomeValue = 0;
+  let cashIncome = 0;
   for (const t of tribes) {
     const pop = tribePopOf(tribeMembers(s, t.id));
     for (const k of STORE_KINDS) {
-      const subsistence = TARGET_PER_POP[k] * pop * (k === "food" ? 0.42 : 0.55);
+      const subsistence = TARGET_PER_POP[k] * pop * (k === "food" ? 0.64 : 0.72);
       const surplus = Math.max(0, t.store[k] - subsistence);
-      const levy = surplus * n.taxRate * efficiency;
+      const levy = surplus * n.taxRate * efficiency * 0.55;
       if (levy <= 0.05) continue;
       t.store[k] -= levy;
       if (n.currencyKind !== "none") {
         const cashShare = n.currencyKind === "metal" ? 0.62 : 0.4;
         n.treasury += levy * BASE_PRICE[k] * cashShare;
+        cashIncome += levy * BASE_PRICE[k] * cashShare;
         n.reserves[k] += levy * (1 - cashShare);
       } else {
         n.reserves[k] += levy;
@@ -5818,6 +5842,7 @@ function tickEconomy(s: WorldState, r: Rng, n: Nation) {
     const levy = (p.goods ?? 0) * n.taxRate * (p.job === "merchant" ? 1.5 : 0.8) * efficiency;
     p.goods = r1((p.goods ?? 0) - levy);
     n.treasury += levy * (n.currencyKind !== "none" ? 1 : 0.35);
+    cashIncome += levy * (n.currencyKind !== "none" ? 1 : 0.35);
     if (n.currencyKind === "none") n.reserves.hide += levy * 0.4;
     incomeValue += levy;
   }
@@ -5833,6 +5858,11 @@ function tickEconomy(s: WorldState, r: Rng, n: Nation) {
       overlord.reserves.food += grain;
     }
   }
+  // reserves are physical goods: they spoil, evaporate and rot
+  n.reserves.food *= 0.8;
+  n.reserves.water *= 0.62;
+  n.reserves.hide *= 0.93;
+  n.reserves.wood *= 0.97;
   // output & boom/bust from real store movement and labour
   const storeValue = tribes.reduce((a, t) =>
     a + STORE_KINDS.reduce((x, k) => x + t.store[k] * BASE_PRICE[k], 0), 0);
@@ -5842,6 +5872,18 @@ function tickEconomy(s: WorldState, r: Rng, n: Nation) {
   const prevValue = n.prevStoreValue || storeValue;
   n.outputTrend = clamp((storeValue - prevValue) / Math.max(prevValue, 1) * 100, -42, 42);
   n.prevStoreValue = storeValue;
+  // ongoing minting from reserve ore keeps coinage abreast of population;
+  // worn coins leave circulation
+  if (n.currencyKind === "metal") {
+    n.coinSupply = Math.round(n.coinSupply * 0.985);
+    if (n.coinSupply < n.pop * 2.6 && n.reserves.ore > 8) {
+      const ore = Math.min(n.reserves.ore * 0.3, 16);
+      n.reserves.ore -= ore;
+      const minted = Math.round(ore * 16);
+      n.coinSupply += minted;
+      n.treasury += minted * 0.3;
+    }
+  }
   // price level & inflation: money supply against real output
   if (n.currencyKind !== "none") {
     const fairLevel = clamp(n.coinSupply / Math.max(n.pop * 2.4, 1) *
@@ -5864,23 +5906,28 @@ function tickEconomy(s: WorldState, r: Rng, n: Nation) {
     n.inflation = 0;
     n.priceLevel = 1;
   }
-  n.wage = r1((4.2 + marketAvg / 16) * n.priceLevel * 10) / 10;
+  n.wage = r1((2.6 + marketAvg / 26) * n.priceLevel * 10) / 10;
   // budget: wages, military upkeep, infrastructure, relief
-  const wageBill = (n.officials.length + 1) * n.wage * 2.1;
+  const wageBill = (n.officials.length + 1) * n.wage * 1.15;
   const militaryBill = tribes.reduce((a, t) =>
-    a + tribeMembers(s, t.id).filter((p) => p.job === "hunter").length, 0) * n.wage * 0.32;
-  const infraBill = tribes.some((t) => t.urban?.project) ? 26 + n.pop * 0.02 : 6;
+    a + tribeMembers(s, t.id).filter((p) => p.job === "hunter").length, 0) * n.wage * 0.17;
+  const infraBill = (tribes.some((t) => t.urban?.project) ? 14 + n.pop * 0.012 : 4) +
+    cashIncome * 0.2;
   const reliefNeed = tribes.reduce((a, t) => {
     const pop = tribePopOf(tribeMembers(s, t.id));
     return a + Math.max(0, pop * 0.85 - t.store.food);
   }, 0);
+  if (n.treasury < -n.pop * 1.6) {
+    // austerity: bills are cut, arrears anger officials and soldiers
+    n.legitimacy = clamp(n.legitimacy - 1.6, 0, 100);
+  }
   n.budget = {
     income: Math.round(incomeValue),
     infra: Math.round(infraBill), military: Math.round(militaryBill),
     relief: Math.round(Math.min(reliefNeed, n.reserves.food)),
     admin: Math.round(wageBill),
   };
-  n.treasury -= wageBill + militaryBill + infraBill;
+  n.treasury -= wageBill + militaryBill + infraBill + cashIncome * 0.14;
   // wages land in real pockets
   for (const o of n.officials) {
     const p = s.residents.find((q) => q.id === o.residentId);
@@ -5910,6 +5957,25 @@ function tickEconomy(s: WorldState, r: Rng, n: Nation) {
       }
     }
   }
+  // a swollen treasury funds public works and dividends, not idle hoards
+  if (n.treasury > n.pop * 5 && n.currencyKind !== "none") {
+    const spend = n.treasury * 0.24;
+    n.treasury -= spend;
+    for (const t of tribes) {
+      t.morale = clamp(t.morale + 2.4, 0, 100);
+      const workers = tribeMembers(s, t.id)
+        .filter((p) => p.age >= 16 && p.age < 58).slice(0, 26);
+      for (const w of workers) {
+        w.goods = r1((w.goods ?? 0) + spend / Math.max(tribes.length, 1) /
+          Math.max(workers.length, 1) * 0.5);
+      }
+    }
+    if (r.chance(0.5)) {
+      addEvent(s, "经济", `${n.name}大兴公共工程`,
+        `国库充盈，${n.rulerName}拨款修缮道路、仓廪与市集，并给工匠与农人发放赏钱。财富流回民间，市集愈发热闹。`,
+        n.civId);
+    }
+  }
   // strata from real wealth ranks and offices
   const adults = members.filter((p) => p.age >= 16);
   const noble = adults.filter((p) => (p.rank ?? 50) >= 88).length;
@@ -5934,15 +6000,15 @@ function tickNationPolitics(s: WorldState, r: Rng, n: Nation) {
   const avgHunger = members.length
     ? members.reduce((a, p) => a + p.hunger * p.n, 0) / Math.max(n.pop, 1) : 40;
   const services = tribes.reduce((a, t) =>
-    a + (t.urban?.buildings.hospital ?? 0) * 5 + (t.urban?.buildings.school ?? 0) * 5 +
-    (t.urban?.buildings.granary ?? 0) * 3 + (t.urban?.sanitation ?? 40) * 0.08, 0) /
+    a + (t.urban?.buildings.hospital ?? 0) * 3.5 + (t.urban?.buildings.school ?? 0) * 3.5 +
+    (t.urban?.buildings.granary ?? 0) * 2 + (t.urban?.sanitation ?? 40) * 0.06, 0) /
     Math.max(tribes.length, 1);
   const order = clamp(72 - n.court.backlog * 1.1 +
     officialCompetence(n, "司法官") * 0.22 +
     tribes.reduce((a, t) => a + (t.urban?.buildings.wall ?? 0) * 4, 0), 5, 97);
   const incomePerHead = n.budget.income / Math.max(n.pop, 1);
   const satisfactionTarget = clamp(
-    avgMorale * 0.44 + (100 - avgHunger) * 0.2 + services * 0.9 + order * 0.16 -
+    avgMorale * 0.42 + (100 - avgHunger) * 0.2 + services * 0.45 + order * 0.15 -
     n.taxRate * 118 - Math.max(0, n.inflation) * 0.85 +
     clamp(n.outputTrend, -18, 18) * 0.32 +
     ((ruler?.pers?.loyal ?? 50) - 50) * 0.07 -
@@ -5970,6 +6036,11 @@ function tickNationPolitics(s: WorldState, r: Rng, n: Nation) {
   const reform = (to: PolityKind, why: string) => {
     const from = n.polity;
     n.polity = to;
+    const suffixOf = (p: PolityKind) => p === "monarchy" ? "王国" : p === "citystate" ? "城邦"
+      : p === "republic" ? "共和国" : p === "aristocracy" ? "议会国" : "联盟";
+    if (n.name.endsWith(suffixOf(from))) {
+      n.name = n.name.slice(0, -suffixOf(from).length) + suffixOf(to);
+    }
     n.legitimacy = clamp(n.legitimacy + 7, 0, 100);
     n.crisisYears = 0;
     addEvent(s, "国家", `${n.name}政治改革：${POLITY_LABELS[from]}→${POLITY_LABELS[to]}`,
@@ -6308,38 +6379,38 @@ function judgeEras(s: WorldState, r: Rng, silent = false) {
     const primMast = Math.max(0, ...tribes.map((t) =>
       TECH_DEFS.reduce((a, d) => a + (t.techs[d.id]?.m ?? 0), 0) / TECH_DEFS.length));
     const advScore = Math.max(0, ...tribes.map(advMasteryScore));
-    const tech = clamp(primMast * 0.52 + advScore * 0.62 +
-      Math.min(16, Math.log10(civ.tech + 1) * 6.4), 0, 100);
+    const tech = clamp(primMast * 0.42 + advScore * 0.5 +
+      Math.min(12, Math.log10(civ.tech + 1) * 5.2), 0, 100);
     const farmsPer = tribes.reduce((a, t) => a + t.buildings.farms, 0) /
       Math.max(civ.pop, 1) * 100;
     const buildingTotal = tribes.reduce((a, t) =>
       a + Object.values(t.urban?.buildings ?? {}).reduce((x, v) => x + v, 0), 0);
     const prod = clamp(
-      Math.max(...tribes.map((t) => t.tools)) * 0.42 + farmsPer * 2.6 +
-      buildingTotal * 2.1 +
+      Math.max(...tribes.map((t) => t.tools)) * 0.3 + farmsPer * 1.8 +
+      buildingTotal * 1.15 +
       tribes.reduce((a, t) => a + t.herd, 0) / Math.max(civ.pop, 1) * 26 +
       (tribes.some((t) => hasAdv(t, "irrigation")) ? 7 : 0) +
       (tribes.some((t) => hasAdv(t, "iron")) ? 8 : 0), 0, 100);
-    const pop = clamp(24 + Math.log10(Math.max(civ.pop, 10) / 110) * 56, 0, 100);
+    const pop = clamp(18 + Math.log10(Math.max(civ.pop, 10) / 110) * 50, 0, 100);
     const nation = (s.states ?? []).find((n) => n.alive &&
       tribes.some((t) => n.tribeIds.includes(t.id)));
     const marketAvg = tribes.reduce((a, t) => a + (t.market ?? 0), 0) / tribes.length;
     const econ = clamp(
-      civ.wealth / Math.max(civ.pop, 1) * 2.1 + marketAvg * 0.42 +
-      (nation?.currencyKind === "metal" ? 17 : nation?.currencyKind === "commodity" ? 10 : 0) +
+      civ.wealth / Math.max(civ.pop, 1) * 1.5 + marketAvg * 0.34 +
+      (nation?.currencyKind === "metal" ? 13 : nation?.currencyKind === "commodity" ? 8 : 0) +
       (nation ? clamp(nation.outputTrend, -14, 14) * 0.4 : 0), 0, 100);
     const cohesion = tribes.reduce((a, t) => a + (t.culture?.cohesion ?? 50), 0) / tribes.length;
-    const culture = clamp(cohesion * 0.52 + Math.min(26, Math.log10(civ.culture + 2) * 11) +
-      tribes.reduce((a, t) => a + (t.urban?.buildings.school ?? 0) * 5 +
-        (t.urban?.buildings.temple ?? 0) * 5, 0) +
+    const culture = clamp(cohesion * 0.42 + Math.min(18, Math.log10(civ.culture + 2) * 8) +
+      tribes.reduce((a, t) => a + (t.urban?.buildings.school ?? 0) * 3.5 +
+        (t.urban?.buildings.temple ?? 0) * 3.5, 0) +
       (tribes.some((t) => hasAdv(t, "philosophy")) ? 9 : 0) +
       (tribes.some((t) => hasAdv(t, "writing")) ? 6 : 0), 0, 100);
     const govScore = Math.max(...tribes.map((t) =>
-      t.gov === "hereditary" ? 52 : t.gov === "council" ? 46 :
-      t.gov === "chiefdom" ? 42 : 30));
+      t.gov === "hereditary" ? 44 : t.gov === "council" ? 38 :
+      t.gov === "chiefdom" ? 36 : 24));
     const inst = clamp(govScore +
-      (nation ? (nation.polity === "alliance" ? 16 : 26) +
-        nation.laws.length * 3.4 + nation.officials.length * 1.8 : 0) +
+      (nation ? (nation.polity === "alliance" ? 12 : 20) +
+        nation.laws.length * 2.4 + nation.officials.length * 1.2 : 0) +
       (tribes.some((t) => hasAdv(t, "lawcode")) ? 8 : 0), 0, 100);
     const score = tech * 0.26 + prod * 0.18 + pop * 0.14 +
       econ * 0.14 + culture * 0.13 + inst * 0.15;
@@ -6356,7 +6427,8 @@ function judgeEras(s: WorldState, r: Rng, silent = false) {
       has("bronze"),
       has("iron"),
       has("writing") && !!nation &&
-        tribes.some((t) => (t.urban?.tier ?? 0) >= 3),
+        tribes.some((t) => (t.urban?.tier ?? 0) >= 3 ||
+          (t.urban?.buildings.admin ?? 0) >= 1),
     ];
     let target = 0;
     for (let i = 1; i <= 4; i++) {

@@ -1,14 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  ACTION_LABELS, CODE_BIOME, H, HAZARD_LABELS, W, dipStatusOf, eraOf, relationOf, stageOf,
+  ACTION_LABELS, CITY_TIER_LABELS, CODE_BIOME, ERAS, H, HAZARD_LABELS, W,
+  dipStatusOf, relationOf, stageOf,
   type Biome, type Civ, type WorldState,
 } from "../../server/src/sim";
 
-export type MapLayer = "terrain" | "power" | "diplomacy" | "trade" | "culture";
+export type MapLayer = "terrain" | "power" | "state" | "city" | "density"
+  | "era" | "diplomacy" | "trade" | "culture";
 const LAYERS: [MapLayer, string][] = [
-  ["terrain", "地形"], ["power", "势力"], ["diplomacy", "外交"],
+  ["terrain", "地形"], ["power", "势力"], ["state", "国家"], ["city", "城市"],
+  ["density", "人口"], ["era", "时代"], ["diplomacy", "外交"],
   ["trade", "贸易"], ["culture", "文化"],
 ];
+const ERA_COLORS = ["#8a7a5c", "#7bc96f", "#e0a100", "#9aa7b8", "#d64f8a"];
 const CULTURE_PALETTE = ["#e4572e", "#2ea86b", "#7c5cd6", "#e0a100", "#2e9be4",
   "#d64f8a", "#4fc3a1", "#b5651d", "#5b8def", "#a3c614", "#c65df0", "#3fb8af"];
 export const cultureColor = (cultureId: number) =>
@@ -189,7 +193,7 @@ function derive(state: WorldState): Derived {
   // farm patchwork around agricultural cities + forest trees
   const farms = new Set<number>();
   for (const civ of state.civs) {
-    const farming = eraOf(civ.tech) >= 1 || (state.tribes ?? []).some(
+    const farming = (civ.eraIdx ?? 0) >= 1 || (state.tribes ?? []).some(
       (t) => t.civId === civ.id && t.alive && (t.techs.agriculture?.m ?? 0) >= 22 && t.buildings.farms > 0);
     if (!civ.alive || !farming) continue;
     for (const city of civ.cities) {
@@ -512,11 +516,19 @@ export function PlanetMap({ state, selectedCivId, tile, onSelect, focus,
         if (ownerId && biome !== "deep" && biome !== "sea" && layerNow !== "diplomacy") {
           const ownerTribe = tribeMap.get(ownerId);
           const ownerCiv = ownerTribe ? civMap.get(ownerTribe.civId) : undefined;
+          const ownerNation = ownerTribe?.stateId != null
+            ? (s.states ?? []).find((n) => n.id === ownerTribe.stateId && n.alive)
+            : undefined;
           const tint = layerNow === "culture"
             ? cultureColor(ownerTribe?.cultureId ?? ownerId)
-            : ownerCiv?.color ?? "#888888";
-          const alpha = layerNow === "power" || layerNow === "culture" ? "59"
-            : layerNow === "trade" ? "14"
+            : layerNow === "state"
+              ? ownerNation?.flag.color ?? "#5a5f8a"
+              : layerNow === "era"
+                ? ERA_COLORS[ownerCiv?.eraIdx ?? 0] as string
+                : ownerCiv?.color ?? "#888888";
+          const alpha = layerNow === "power" || layerNow === "culture" ||
+              layerNow === "state" || layerNow === "era" ? "59"
+            : layerNow === "trade" || layerNow === "density" || layerNow === "city" ? "14"
             : ownerCiv?.id === selRef.current.selectedCivId ? "2b" : "17";
           ctx.fillStyle = tint + alpha;
           ctx.beginPath();
@@ -530,6 +542,7 @@ export function PlanetMap({ state, selectedCivId, tile, onSelect, focus,
             const ownerAt = (nx2: number, ny2: number) =>
               (s.territoryMap ?? [])[ny2 * W + (((nx2 % W) + W) % W)] ?? 0;
             ctx.strokeStyle = tint + (layerNow === "terrain" ? "aa" : "e6");
+            // state borders follow nations, not tribes
             ctx.lineWidth = layerNow === "terrain" ? 1.1 : 1.7;
             ctx.beginPath();
             if (ownerAt(x + 1, y) !== ownerId) { ctx.moveTo(px[i10] as number, py[i10] as number); ctx.lineTo(px[i11] as number, py[i11] as number); }
@@ -720,6 +733,111 @@ export function PlanetMap({ state, selectedCivId, tile, onSelect, focus,
             ctx.textAlign = "center";
             ctx.fillText(`${tribe.name} ${tribe.landCells ?? 0}格`, q.x, q.y - 16);
           }
+        }
+      }
+      // ---- state / city / density / era overlays ----
+      if (layerNow === "state") {
+        for (const nation of (s.states ?? []).filter((n) => n.alive)) {
+          const capital = tribeAlive.find((t) => t.id === nation.capitalTribeId);
+          if (!capital) continue;
+          const q = project(capital.x + 0.5, capital.y + 0.5, 0.045);
+          if (q.z < 0.05) continue;
+          ctx.fillStyle = nation.flag.color;
+          ctx.strokeStyle = "rgba(255,255,255,0.9)";
+          ctx.lineWidth = 1.4;
+          ctx.beginPath(); ctx.arc(q.x, q.y - 20, 10, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+          ctx.fillStyle = "#fff";
+          ctx.font = "12px serif";
+          ctx.textAlign = "center";
+          ctx.fillText(nation.flag.symbol, q.x, q.y - 16);
+          ctx.font = "bold 11px sans-serif";
+          ctx.fillStyle = "rgba(238,240,255,0.96)";
+          ctx.fillText(`${nation.name} · ${Math.round(nation.pop)}人`, q.x, q.y - 36);
+        }
+        for (const tribe of tribeAlive) {
+          if (tribe.stateId != null) continue;
+          const q = project(tribe.x + 0.5, tribe.y + 0.5, 0.04);
+          if (q.z < 0.05) continue;
+          ctx.fillStyle = "rgba(200,205,235,0.75)";
+          ctx.font = "10px sans-serif";
+          ctx.textAlign = "center";
+          ctx.fillText(`${tribe.name}（未建国）`, q.x, q.y - 14);
+        }
+      }
+      if (layerNow === "city") {
+        for (const tribe of tribeAlive) {
+          const tier = tribe.urban?.tier ?? 0;
+          const q = project(tribe.x + 0.5, tribe.y + 0.5, 0.04);
+          if (q.z < 0.05) continue;
+          const r = 4 + tier * 2.6;
+          ctx.fillStyle = ["#a3aad0", "#7bc96f", "#3fe0c5", "#f2c14e", "#e4572e"][tier] as string;
+          ctx.strokeStyle = "rgba(10,12,34,0.85)";
+          ctx.lineWidth = 1.2;
+          ctx.beginPath(); ctx.arc(q.x, q.y - 12, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+          ctx.fillStyle = "#10142e";
+          ctx.font = `bold ${Math.max(8, r)}px sans-serif`;
+          ctx.textAlign = "center";
+          ctx.fillText(["聚", "村", "镇", "城", "都"][tier] as string, q.x, q.y - 12 + r * 0.36);
+          ctx.fillStyle = "rgba(238,240,255,0.94)";
+          ctx.font = "10px sans-serif";
+          ctx.fillText(`${tribe.cityName} · ${CITY_TIER_LABELS[tier]} · ${tribe.urban?.industry ?? ""}`,
+            q.x, q.y - 12 - r - 4);
+          for (const st of tribe.settlements ?? []) {
+            const sq = project(st.x + 0.5, st.y + 0.5, 0.035);
+            if (sq.z < 0.05) continue;
+            ctx.fillStyle = "rgba(243,234,210,0.92)";
+            ctx.font = "9px sans-serif";
+            ctx.fillText(`${st.name}(${CITY_TIER_LABELS[st.tier ?? 0]})`, sq.x, sq.y - 9);
+          }
+        }
+      }
+      if (layerNow === "density") {
+        const popOf = (tribeId: number) => (s.residents ?? [])
+          .filter((p) => p.tribeId === tribeId).reduce((a, p) => a + p.n, 0);
+        for (const tribe of tribeAlive) {
+          const pop = popOf(tribe.id);
+          const q = project(tribe.x + 0.5, tribe.y + 0.5, 0.03);
+          if (q.z < 0.05) continue;
+          const radius = 12 + Math.sqrt(Math.max(pop, 1)) * 1.55;
+          const heat = ctx.createRadialGradient(q.x, q.y, 0, q.x, q.y, radius);
+          const intensity = Math.min(0.72, 0.18 + pop / 900);
+          heat.addColorStop(0, `rgba(255,84,60,${intensity})`);
+          heat.addColorStop(0.55, `rgba(242,193,78,${intensity * 0.55})`);
+          heat.addColorStop(1, "rgba(242,193,78,0)");
+          ctx.fillStyle = heat;
+          ctx.beginPath(); ctx.arc(q.x, q.y, radius, 0, Math.PI * 2); ctx.fill();
+          ctx.fillStyle = "rgba(255,255,255,0.95)";
+          ctx.font = "bold 10px sans-serif";
+          ctx.textAlign = "center";
+          ctx.fillText(`${tribe.cityName} ${Math.round(pop)}`, q.x, q.y - radius * 0.55);
+          for (const st of tribe.settlements ?? []) {
+            const sq = project(st.x + 0.5, st.y + 0.5, 0.03);
+            if (sq.z < 0.05) continue;
+            const sr = 8 + Math.sqrt(Math.max(st.pop, 1)) * 1.1;
+            const sheat = ctx.createRadialGradient(sq.x, sq.y, 0, sq.x, sq.y, sr);
+            sheat.addColorStop(0, "rgba(255,140,60,0.5)");
+            sheat.addColorStop(1, "rgba(255,140,60,0)");
+            ctx.fillStyle = sheat;
+            ctx.beginPath(); ctx.arc(sq.x, sq.y, sr, 0, Math.PI * 2); ctx.fill();
+          }
+        }
+      }
+      if (layerNow === "era") {
+        for (const tribe of tribeAlive) {
+          const civ = (s.civs ?? []).find((c) => c.id === tribe.civId);
+          if (!civ) continue;
+          const q = project(tribe.x + 0.5, tribe.y + 0.5, 0.04);
+          if (q.z < 0.05) continue;
+          ctx.fillStyle = "rgba(10,12,34,0.72)";
+          const label = `${ERAS[civ.eraIdx ?? 0]} · ${(civ.eraScore ?? 0).toFixed(0)}分`;
+          ctx.font = "11px sans-serif";
+          const wText = ctx.measureText(label).width + 12;
+          ctx.beginPath();
+          ctx.roundRect(q.x - wText / 2, q.y - 32, wText, 17, 8);
+          ctx.fill();
+          ctx.fillStyle = ERA_COLORS[civ.eraIdx ?? 0] as string;
+          ctx.textAlign = "center";
+          ctx.fillText(label, q.x, q.y - 20);
         }
       }
       for (const hazard of s.hazards ?? []) {
@@ -1180,23 +1298,29 @@ export function PlanetMap({ state, selectedCivId, tile, onSelect, focus,
           velRef.current = { vx: 0, vy: 0 };
         }}
       />
-      <div className="absolute bottom-3 right-3 flex flex-col items-end gap-1.5" role="group" aria-label="地图图层">
+      <div className="absolute bottom-3 left-3 flex flex-col items-start gap-1.5" role="group" aria-label="地图图层">
+        <div className="grid grid-cols-3 gap-1">
         {LAYERS.map(([key, label]) => (
           <button key={key} type="button" aria-label={`切换到${label}地图图层`}
             aria-pressed={layer === key} onClick={() => setLayer(key)}
-            className={`rounded-full border px-3 py-1 text-xs backdrop-blur ${
+            className={`rounded-full border px-2 py-1 text-xs backdrop-blur ${
               layer === key
                 ? "border-[var(--accent)] bg-[var(--accent)] font-bold text-[var(--on-accent)]"
                 : "border-[var(--border)] bg-[#12163a]/80 text-[var(--dim)]"}`}>
             {label}
           </button>
         ))}
-        <p className="max-w-[9.5rem] rounded-xl bg-black/45 px-2 py-1 text-right text-[10px] leading-snug text-white/80">
+        </div>
+        <p className="max-w-[9.5rem] rounded-xl bg-black/45 px-2 py-1 text-left text-[10px] leading-snug text-white/80">
           {layer === "terrain" && "部落领地以淡色标示，边界随聚落与人口变化"}
           {layer === "power" && "势力范围与聚落：格数为实际控制土地"}
           {layer === "diplomacy" && "青绿联盟 · 绿友好 · 灰中立 · 橙竞争 · 红敌对"}
           {layer === "trade" && "金线为商路，商队在途，⚖ 为集市"}
           {layer === "culture" && "同色为同一文化谱系，标签为图腾与语言"}
+          {layer === "state" && "国家势力范围与国旗，灰色为尚未建国的部落"}
+          {layer === "city" && "聚落→村庄→城镇→城市→都城，标签含产业定位"}
+          {layer === "density" && "人口密度热力：越红越稠密，数字为实际人口"}
+          {layer === "era" && "科技时代分布：颜色与标签为综合判定时代"}
         </p>
       </div>
       <div className="absolute right-3 top-14 flex flex-col gap-2">
@@ -1221,7 +1345,7 @@ function drawCity(
   now: number,
 ) {
   const { civ } = city;
-  const era = eraOf(civ.tech);
+  const era = [0, 1, 3, 4, 5][civ.eraIdx ?? 0] as number; // judged era -> building style
   const scale = (city.capital ? 1.3 : 0.92) * (0.82 + Math.min(city.pop, 9000) / 9000 * 0.55);
   const u = unit * scale;
   const night = city.night;

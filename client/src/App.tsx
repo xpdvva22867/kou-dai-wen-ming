@@ -7,20 +7,23 @@ import { api, type ApiResponse } from "./api";
 
 const FIELDS = actionFields<typeof Actions>();
 import {
-  ACTION_LABELS, BOND_LABELS, CODE_BIOME, ERAS, ERA_TECH, GOV_LABELS, JOB_LABELS,
-  NODE_LABELS, PERS_LABELS, RESOURCE_LABELS,
-  SKILL_LABELS, TECH_DEFS, W, eraOf, relationOf, stageOf, techName,
+  ACTION_LABELS, ADV_TECH_DEFS, BOND_LABELS, BUILDING_LABELS, CITY_TIER_LABELS,
+  CODE_BIOME,
+  ERAS, ERA_SCORE, GOV_LABELS, JOB_LABELS, NODE_LABELS, PERS_LABELS,
+  POLITY_LABELS, RESOURCE_LABELS,
+  SKILL_LABELS, TECH_DEFS, W, relationOf, stageOf, techName,
   type ActionKind, type Civ, type PersKey, type Resident, type ResourceKind, type Tribe,
   type WorldState,
 } from "../../server/src/sim";
 import { SocietyPanel, wealthOf } from "./SocietyPanel";
+import { StatePanel } from "./StatePanel";
 import { ObservePanel } from "./ObservePanel";
 import { PlanetMap, type FocusTarget } from "./PlanetMap";
 
 type StateData = ApiResponse<typeof api, "getState">;
 type GodKind = "bless" | "plague" | "meteor" | "quake" | "grantTech" | "grantWealth"
   | "addPop" | "miracle" | "peace" | "war" | "createCiv" | "creature" | "ruin" | "terraform";
-type Tab = "map" | "tribes" | "people" | "society" | "observe" | "civs" | "history" | "god" | "world";
+type Tab = "map" | "tribes" | "people" | "society" | "observe" | "states" | "civs" | "history" | "god" | "world";
 
 const SEASONS = ["春", "夏", "秋", "冬"];
 const BIOME_CN: Record<string, string> = {
@@ -41,6 +44,7 @@ export function App() {
   const [selectedCivId, setSelectedCivId] = useState<number | null>(null);
   const [selectedResidentId, setSelectedResidentId] = useState<number | null>(null);
   const [selectedTribeId, setSelectedTribeId] = useState<number | null>(null);
+  const [selectedStateId, setSelectedStateId] = useState<number | null>(null);
   const [tile, setTile] = useState<{ x: number; y: number } | null>(null);
   const [focus, setFocus] = useState<FocusTarget | null>(null);
   const locate = (x: number, y: number) => {
@@ -98,7 +102,8 @@ export function App() {
 
   const alive = state.civs.filter((c) => c.alive);
   const totalPop = alive.reduce((a, c) => a + c.pop, 0);
-  const maxEra = alive.length ? Math.max(...alive.map((c) => eraOf(c.tech))) : 0;
+  const maxEra = alive.length ? Math.max(...alive.map((c) => c.eraIdx ?? 0)) : 0;
+  const nationCount = (state.states ?? []).filter((n) => n.alive).length;
   const selectedCiv = state.civs.find((c) => c.id === selectedCivId) ?? alive[0] ?? null;
   const tileBiome = tile ? CODE_BIOME[state.biomes[tile.y * W + tile.x] ?? "D"] : null;
   const tileResource = tile ? state.resources.find((r) => r.x === tile.x && r.y === tile.y) : undefined;
@@ -112,6 +117,13 @@ export function App() {
   const tribePop = (t: Tribe) => residents.filter((p) => p.tribeId === t.id).reduce((a, p) => a + p.n, 0);
   const tileNodes = tile ? (state.nodes ?? []).filter((n) => n.known &&
     Math.abs(n.x - tile.x) <= 2 && Math.abs(n.y - tile.y) <= 2) : [];
+  const tileOwnerTribe = tile ? (() => {
+    const ownerId = (state.territoryMap ?? [])[tile.y * W + tile.x] ?? 0;
+    return tribes.find((t) => t.id === ownerId) ?? null;
+  })() : null;
+  const tileNation = tileOwnerTribe?.stateId != null
+    ? (state.states ?? []).find((n) => n.id === tileOwnerTribe.stateId && n.alive) ?? null
+    : null;
 
   const god = (kind: GodKind, useTile = false) => godMut.mutate({
     kind,
@@ -136,6 +148,7 @@ export function App() {
             <span>人口 <b className="text-[var(--text)]">{fmt(totalPop)}</b></span>
             <span>文明 <b className="text-[var(--text)]">{alive.length}</b></span>
             <span>部落 <b className="text-[var(--text)]">{(state.tribes ?? []).filter((t) => t.alive).length}</b></span>
+            <span>国家 <b className="text-[var(--accent)]">{nationCount}</b></span>
             <span className="hidden sm:inline">原始科技 <b className="text-[var(--teal)]">
               {Math.max(0, ...(state.tribes ?? []).filter((t) => t.alive).map((t) =>
                 TECH_DEFS.filter((d) => (t.techs[d.id]?.m ?? 0) >= 22).length))}/12</b></span>
@@ -269,7 +282,7 @@ export function App() {
               <span className="min-w-0 flex-1 sm:flex-none">
                 <span className="block truncate whitespace-nowrap text-sm font-bold">{selectedCiv.name}</span>
                 <span className="block whitespace-nowrap text-xs text-[var(--dim)]">
-                  {ERAS[eraOf(selectedCiv.tech)]} · {fmt(selectedCiv.pop)}人 · {selectedCiv.cities.length}城
+                  {ERAS[selectedCiv.eraIdx ?? 0]} · {fmt(selectedCiv.pop)}人 · {selectedCiv.cities.length}城
                 </span>
               </span>
               <button type="button" aria-label={`定位${selectedCiv.name}首都`}
@@ -287,8 +300,18 @@ export function App() {
                 <b>{tileBiome ? BIOME_CN[tileBiome] : "未知"}</b>
                 <span className="text-[var(--dim)]"> · 坐标 ({tile.x}, {tile.y})</span>
                 {tileResource && <span className="text-[var(--accent)]"> · {tileResource.kind}</span>}
-                {tileCity && <span> · {tileCity.civ.name}的{tileCity.city.name}（{fmt(tileCity.city.pop)}人）</span>}
+                {tileCity && <span> · {tileCity.civ.name}的{tileCity.city.name}
+                  （{CITY_TIER_LABELS[tileCity.city.tier ?? 0]} · {fmt(tileCity.city.pop)}人）</span>}
               </p>
+              {tileOwnerTribe && (
+                <p className="mt-1 text-xs text-[var(--dim)]">
+                  领地归属：{tileNation
+                    ? `${tileNation.flag.symbol} ${tileNation.name}（${POLITY_LABELS[tileNation.polity]}）· ${tileOwnerTribe.name}`
+                    : `${tileOwnerTribe.name}（尚未建国）`}
+                  {" "}· {tileOwnerTribe.cityName}{CITY_TIER_LABELS[tileOwnerTribe.urban?.tier ?? 0]}
+                  · {tileOwnerTribe.urban?.industry}
+                </p>
+              )}
               {tileNodes.length > 0 && (
                 <p className="mt-1 text-xs text-[var(--dim)]">
                   已知资源：{tileNodes.map((n) =>
@@ -302,6 +325,18 @@ export function App() {
                   className="rounded-full border border-[var(--border)] px-3 text-xs disabled:opacity-40">在此创造文明</button>
                 <button type="button" disabled={busy} onClick={() => god("creature", true)}
                   className="rounded-full border border-[var(--border)] px-3 text-xs disabled:opacity-40">放出神造生物</button>
+                {tileNation && (
+                  <button type="button" aria-label={`查看国家${tileNation.name}详情`}
+                    onClick={() => { setSelectedStateId(tileNation.id); setTab("states"); }}
+                    className="rounded-full bg-[var(--accent)] px-3 text-xs font-bold text-[var(--on-accent)]">
+                    {tileNation.flag.symbol} {tileNation.name}
+                  </button>
+                )}
+                {tileOwnerTribe && (
+                  <button type="button" aria-label={`查看部落${tileOwnerTribe.name}详情`}
+                    onClick={() => { setSelectedTribeId(tileOwnerTribe.id); setTab("tribes"); }}
+                    className="rounded-full border border-[var(--border)] px-3 text-xs">部落详情</button>
+                )}
                 <button type="button" aria-label="取消选择土地" onClick={() => setTile(null)}
                   className="rounded-full border border-[var(--border)] px-3 text-xs">取消</button>
               </div>
@@ -347,6 +382,13 @@ export function App() {
                 onLocate={locate}
                 onResident={(id) => { setSelectedResidentId(id); setTab("people"); }} />
             )}
+            {tab === "states" && (
+              <StatePanel state={state} selectedId={selectedStateId}
+                onSelect={(id) => setSelectedStateId(id)}
+                onLocate={locate}
+                onTribe={(id) => { setSelectedTribeId(id); setTab("tribes"); }}
+                onResident={(id) => { setSelectedResidentId(id); setTab("people"); }} />
+            )}
             {tab === "civs" && (
               <CivsPanel state={state} selectedId={selectedCiv?.id ?? null}
                 onSelect={(id) => setSelectedCivId(id)} onLocate={locate}
@@ -373,15 +415,16 @@ export function App() {
 
       {/* tab bar */}
       <nav className="z-20 border-t border-[var(--border)] bg-[#12163a] pb-safe" aria-label="主导航">
-        <div className="mx-auto grid max-w-2xl grid-cols-9">
+        <div className="mx-auto grid max-w-2xl grid-cols-10">
           {([
             ["map", "🗺 地图"], ["tribes", "🏕 部落"], ["people", "👥 居民"],
-            ["society", "🧬 社会"], ["observe", "🔭 观察"], ["civs", "♜ 文明"], ["history", "📜 历史"],
+            ["society", "🧬 社会"], ["observe", "🔭 观察"], ["states", "👑 国家"],
+            ["civs", "♜ 文明"], ["history", "📜 历史"],
             ["god", "✦ 神明"], ["world", "🌍 世界"],
           ] as [Tab, string][]).map(([t, label]) => (
             <button key={t} type="button" aria-label={label} aria-pressed={tab === t}
               onClick={() => setTab(t)}
-              className={`py-2.5 text-[11px] sm:text-sm ${tab === t ? "font-bold text-[var(--accent)]" : "text-[var(--dim)]"}`}>
+              className={`py-2.5 text-[10px] sm:text-sm ${tab === t ? "font-bold text-[var(--accent)]" : "text-[var(--dim)]"}`}>
               {label}
             </button>
           ))}
@@ -468,7 +511,16 @@ function TribesPanel({ state, selectedId, onSelect, onLocate, onResident }: {
             <div>
               <h3 className="font-display text-lg font-black">{tribe.name}</h3>
               <p className="text-xs text-[var(--dim)]">
-                {tribe.foundedYear}年建立 · 营地{tribe.cityName} · 属{civ?.name ?? "无"} ·
+                {tribe.foundedYear}年建立 · {tribe.cityName}
+                （{CITY_TIER_LABELS[tribe.urban?.tier ?? 0]} · {tribe.urban?.industry}）·
+                属{civ?.name ?? "无"} · {(() => {
+                  const nation = tribe.stateId != null
+                    ? (state.states ?? []).find((n) => n.id === tribe.stateId && n.alive)
+                    : undefined;
+                  return nation
+                    ? `${nation.flag.symbol} ${nation.name}${nation.capitalTribeId === tribe.id ? "首都" : "成员"}`
+                    : "尚未建国";
+                })()} ·
                 累计出生{fmt(tribe.births)} · 死亡{fmt(tribe.deaths)}
               </p>
             </div>
@@ -518,6 +570,13 @@ function TribesPanel({ state, selectedId, onSelect, onLocate, onResident }: {
             <span className="rounded-full border border-[var(--border)] px-2.5 py-1">🏺 储藏室 {tribe.buildings.storage}</span>
             <span className="rounded-full border border-[var(--border)] px-2.5 py-1">🌾 农田 {tribe.buildings.farms}</span>
             <span className="rounded-full border border-[var(--border)] px-2.5 py-1">🐑 畜栏 {tribe.buildings.pens}</span>
+            {Object.entries(tribe.urban?.buildings ?? {})
+              .filter(([, v]) => v > 0)
+              .map(([k, v]) => (
+                <span key={k} className="rounded-full border border-[var(--teal)] px-2.5 py-1">
+                  {BUILDING_LABELS[k as keyof typeof BUILDING_LABELS] ?? k} {v}
+                </span>
+              ))}
           </div>
           {tribe.project && (
             <div className="mt-2">
@@ -526,6 +585,28 @@ function TribesPanel({ state, selectedId, onSelect, onLocate, onResident }: {
             </div>
           )}
 
+          <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
+            公共卫生{(tribe.urban?.sanitation ?? 0).toFixed(0)} ·
+            基础设施{(tribe.urban?.infra ?? 0).toFixed(0)} ·
+            人口密度{(tribe.urban?.density ?? 0).toFixed(0)}
+            {tribe.urban?.project
+              ? ` · 在建${BUILDING_LABELS[tribe.urban.project.kind]}（${tribe.urban.project.phase === "plan" ? "规划中" : tribe.urban.project.phase === "transport" ? "运输材料中" : `施工${Math.round(tribe.urban.project.progress / tribe.urban.project.needed * 100)}%`}）`
+              : " · 暂无在建工程"}
+          </p>
+          <p className="mt-4 text-sm font-bold">进阶科技（冶铜、文字、车轮…由实践驱动）</p>
+          <div className="mt-1.5 flex flex-wrap gap-1.5 text-xs">
+            {ADV_TECH_DEFS.map((d) => {
+              const t = tribe.advTechs?.[d.id];
+              const m = t?.m ?? 0;
+              return (
+                <span key={d.id}
+                  className={`rounded-full border px-2.5 py-1 ${m >= 22 ? "border-[var(--teal)] text-[var(--teal)]" : "border-[var(--border)] text-[var(--dim)]"}`}>
+                  {m >= 22 ? "◆" : "◇"} {d.name}
+                  {m > 0 ? ` ${m.toFixed(0)}%` : ""}
+                </span>
+              );
+            })}
+          </div>
           <p className="mt-4 text-sm font-bold">本季劳动分配（居民自主选择）</p>
           <div className="mt-1.5 flex flex-wrap gap-1.5 text-xs">
             {laborEntries.map(([kind, n]) => (
@@ -961,7 +1042,7 @@ function CivsPanel({ state, selectedId, onSelect, onLocate, onTribe }: {
             <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-lg text-white" style={{ background: c.color }}>{c.symbol}</span>
             <span className="min-w-0 flex-1">
               <span className="block truncate font-bold">{c.name}{c.alive ? "" : "（已灭亡）"}</span>
-              <span className="block text-xs text-[var(--dim)]">{ERAS[eraOf(c.tech)]} · {c.cities.length} 城 · {c.government}</span>
+              <span className="block text-xs text-[var(--dim)]">{ERAS[c.eraIdx ?? 0]}（{(c.eraScore ?? 0).toFixed(0)}分）· {c.cities.length} 城 · {c.government}</span>
             </span>
             <span className="text-right text-sm"><b>{fmt(c.pop)}</b><span className="block text-xs text-[var(--dim)]">人口</span></span>
           </button>
@@ -983,7 +1064,12 @@ function CivsPanel({ state, selectedId, onSelect, onLocate, onTribe }: {
           <div className="mt-3 space-y-1.5">
             <Bar label="粮食" value={civ.food} max={Math.max(civ.pop * 2.2, 1)} color="#7bc96f" />
             <Bar label="财富" value={civ.wealth} max={Math.max(civ.pop * 2, 100)} color="#f2c14e" />
-            <Bar label="科技" value={civ.tech} max={ERA_TECH[Math.min(9, eraOf(civ.tech) + 1)] ?? 1250} color="#2e9be4" />
+            <Bar label="时代评分" value={civ.eraScore ?? 0}
+              max={ERA_SCORE[Math.min(4, (civ.eraIdx ?? 0) + 1)] ?? 100} color="#2e9be4" />
+            <Bar label="科技" value={civ.eraParts?.tech ?? 0} color="#2e9be4" />
+            <Bar label="生产力" value={civ.eraParts?.prod ?? 0} color="#7bc96f" />
+            <Bar label="经济" value={civ.eraParts?.econ ?? 0} color="#f2c14e" />
+            <Bar label="制度" value={civ.eraParts?.inst ?? 0} color="#3fe0c5" />
             <Bar label="稳定" value={civ.stability} />
             <Bar label="军力" value={civ.military} max={Math.max(civ.pop * 0.2, 10)} color="#e4572e" />
             <Bar label="文化" value={civ.culture} max={Math.max(civ.culture, 100)} color="#d64f8a" />
@@ -996,7 +1082,7 @@ function CivsPanel({ state, selectedId, onSelect, onLocate, onTribe }: {
                 <button key={c.id} type="button" aria-label={`在地图上定位城市${c.name}`}
                   onClick={() => onLocate(c.x, c.y)}
                   className="rounded-full border border-[var(--border)] px-2.5 text-xs">
-                  📍 {c.name}{c.capital ? "★" : ""} · {fmt(c.pop)}人
+                  📍 {c.name}{c.capital ? "★" : ""} · {CITY_TIER_LABELS[c.tier ?? 0]} · {fmt(c.pop)}人
                 </button>
               ))}
               {civ.cities.length === 0 && <span className="text-sm">无</span>}
@@ -1176,20 +1262,43 @@ function HistoryPanel({ state }: { state: WorldState }) {
 
       {sub === "tech" && (
         <ol className="mt-4 space-y-2">
+          <p className="text-xs leading-relaxed text-[var(--dim)]">
+            时代由科技、生产力、人口、经济、文化、制度六项综合判定，可倒退；
+            详细评分见「国家」页的时代分布。
+          </p>
           {ERAS.map((era, i) => (
             <li key={era} className="rounded-2xl border border-[var(--border)] p-3">
               <p className="font-bold">{i + 1}. {era}
-                <span className="ml-2 text-xs font-normal text-[var(--dim)]">科技 ≥ {ERA_TECH[i]}</span></p>
+                <span className="ml-2 text-xs font-normal text-[var(--dim)]">综合评分 ≥ {ERA_SCORE[i]}</span></p>
               <div className="mt-1 flex flex-wrap gap-1.5">
-                {alive.filter((c) => eraOf(c.tech) === i).map((c) => (
+                {alive.filter((c) => (c.eraIdx ?? 0) === i).map((c) => (
                   <span key={c.id} className="rounded-full px-2.5 py-0.5 text-xs font-bold text-white" style={{ background: c.color }}>
-                    {c.symbol} {c.name}
+                    {c.symbol} {c.name} · {(c.eraScore ?? 0).toFixed(0)}分
                   </span>
                 ))}
-                {alive.every((c) => eraOf(c.tech) !== i) && <span className="text-xs text-[var(--dim)]">暂无文明抵达</span>}
+                {alive.every((c) => (c.eraIdx ?? 0) !== i) && <span className="text-xs text-[var(--dim)]">暂无文明处于此时代</span>}
               </div>
             </li>
           ))}
+          <li className="rounded-2xl border border-[var(--border)] p-3">
+            <p className="font-bold">进阶科技（实践驱动）</p>
+            <div className="mt-1.5 space-y-1">
+              {ADV_TECH_DEFS.map((d) => {
+                const holders = (state.tribes ?? []).filter((t) =>
+                  t.alive && (t.advTechs?.[d.id]?.m ?? 0) >= 22);
+                return (
+                  <p key={d.id} className="text-sm">
+                    <span className={holders.length ? "text-[var(--teal)]" : "text-[var(--dim)]"}>
+                      {holders.length ? "◆" : "◇"} {d.name}
+                    </span>
+                    <span className="ml-2 text-xs text-[var(--dim)]">
+                      {holders.length ? holders.map((t) => t.name).join("、") : "尚未被掌握"}
+                    </span>
+                  </p>
+                );
+              })}
+            </div>
+          </li>
           {alive.some((c) => c.special) && (
             <p className="text-sm text-[var(--accent)]">
               特殊路线：{alive.filter((c) => c.special).map((c) => `${c.name}·${c.special}`).join("、")}
@@ -1252,7 +1361,7 @@ function HistoryPanel({ state }: { state: WorldState }) {
               <p className="font-bold"><span style={{ color: c.color }}>{c.symbol}</span> {c.name}
                 <span className="ml-2 text-xs font-normal text-[var(--dim)]">{c.foundedYear}–{c.diedYear}年</span></p>
               <p className="text-sm text-[var(--dim)]">
-                巅峰人口 {fmt(c.peakPop)} · 止步于{ERAS[eraOf(c.tech)]} · 遗留发明：{c.inventions.join("、") || "无"} ·
+                巅峰人口 {fmt(c.peakPop)} · 止步于{ERAS[c.eraIdx ?? 0]} · 遗留发明：{c.inventions.join("、") || "无"} ·
                 {c.language}与{c.religion}仍在邻国歌谣中流传。
               </p>
             </article>
