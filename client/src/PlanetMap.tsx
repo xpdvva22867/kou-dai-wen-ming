@@ -254,6 +254,7 @@ export function PlanetMap({ state, selectedCivId, tile, onSelect, focus,
   const layerRef = useRef<MapLayer>("terrain");
   layerRef.current = layer;
   const [histIdx, setHistIdx] = useState<number | null>(null);
+  const [layersOpen, setLayersOpen] = useState(false);
   const histRef = useRef<{ idx: number | null; cacheYear: number; owners: number[] }>(
     { idx: null, cacheYear: -1, owners: [] });
   histRef.current.idx = histIdx;
@@ -1349,7 +1350,7 @@ export function PlanetMap({ state, selectedCivId, tile, onSelect, focus,
     targetRef.current = { ...base, zoom: Math.max(0.85, Math.min(3.4, base.zoom * factor)) };
   };
 
-  const btnCls = "flex h-10 w-10 items-center justify-center rounded-full border border-white/20 bg-[#12163a]/80 text-base text-white shadow-lg backdrop-blur";
+  const btnCls = "flex h-11 w-11 items-center justify-center rounded-full border border-white/20 bg-[#12163a]/80 text-base text-white shadow-lg backdrop-blur lg:h-10 lg:w-10";
 
   return (
     <div className="relative h-full w-full">
@@ -1430,11 +1431,17 @@ export function PlanetMap({ state, selectedCivId, tile, onSelect, focus,
           velRef.current = { vx: 0, vy: 0 };
         }}
       />
-      <div className="absolute bottom-3 left-3 flex flex-col items-start gap-1.5" role="group" aria-label="地图图层">
-        <div className="grid grid-cols-4 gap-1">
+      <div className="absolute left-3 top-3 flex flex-col items-start gap-1.5 lg:bottom-3 lg:top-auto" role="group" aria-label="地图图层">
+        <button type="button" aria-label={layersOpen ? "收起地图图层" : "展开地图图层"}
+          aria-expanded={layersOpen} onClick={() => setLayersOpen(!layersOpen)}
+          className="rounded-full border border-[var(--border)] bg-[#12163a]/85 px-3 text-xs text-white shadow-lg backdrop-blur lg:hidden">
+          图层 · <b className="text-[var(--accent)]">{LAYERS.find(([k]) => k === layer)?.[1] ?? "地形"}</b> {layersOpen ? "⌃" : "⌄"}
+        </button>
+        <div className={`max-w-[calc(100vw-6rem)] grid-cols-4 gap-1 rounded-2xl bg-[#12163a]/85 p-1.5 backdrop-blur lg:grid lg:bg-transparent lg:p-0 ${layersOpen ? "grid" : "hidden"}`}>
         {LAYERS.map(([key, label]) => (
           <button key={key} type="button" aria-label={`切换到${label}地图图层`}
-            aria-pressed={layer === key} onClick={() => setLayer(key)}
+            aria-pressed={layer === key}
+            onClick={() => { setLayer(key); if (window.innerWidth < 1024) setLayersOpen(false); }}
             className={`rounded-full border px-2 py-1 text-xs backdrop-blur ${
               layer === key
                 ? "border-[var(--accent)] bg-[var(--accent)] font-bold text-[var(--on-accent)]"
@@ -1443,7 +1450,7 @@ export function PlanetMap({ state, selectedCivId, tile, onSelect, focus,
           </button>
         ))}
         </div>
-        <p className="max-w-[9.5rem] rounded-xl bg-black/45 px-2 py-1 text-left text-[10px] leading-snug text-white/80">
+        <p className={`max-w-[9.5rem] rounded-xl bg-black/45 px-2 py-1 text-left text-[10px] leading-snug text-white/80 lg:block ${layersOpen ? "block" : "hidden"}`}>
           {layer === "terrain" && "部落领地以淡色标示，边界随聚落与人口变化"}
           {layer === "power" && "势力范围与聚落：格数为实际控制土地"}
           {layer === "diplomacy" && "青绿联盟 · 绿友好 · 灰中立 · 橙竞争 · 红敌对"}
@@ -1474,7 +1481,7 @@ export function PlanetMap({ state, selectedCivId, tile, onSelect, focus,
           </div>
         )}
       </div>
-      <div className="absolute right-3 top-14 flex flex-col gap-2">
+      <div className="absolute right-3 top-3 flex flex-col gap-2 lg:top-14">
         <button type="button" aria-label="放大星球" className={btnCls} onClick={() => zoomBy(1.3)}>＋</button>
         <button type="button" aria-label="缩小星球" className={btnCls} onClick={() => zoomBy(0.77)}>－</button>
         <button type="button" aria-label="回到星球全景" className={btnCls}

@@ -47,6 +47,17 @@
   body { background: var(--bg); }
 }
 
+.no-scrollbar { scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+.no-scrollbar::-webkit-scrollbar { display: none; }
+
+/* phone sheet: a little more air between list cards, desktop untouched */
+@media (max-width: 1023.98px) {
+  .sheet-panel .space-y-2 > * + * { margin-top: 0.75rem; }
+  .sheet-panel .space-y-1\.5 > * + * { margin-top: 0.5rem; }
+  .sheet-panel .p-3 { padding: 0.9rem; }
+  .sheet-panel .mt-3 { margin-top: 1rem; }
+}
+
 .scroll-thin::-webkit-scrollbar { width: 5px; }
 .scroll-thin::-webkit-scrollbar-thumb { background: #3a4180; border-radius: 99px; }
 

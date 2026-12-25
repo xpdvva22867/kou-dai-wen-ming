@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
@@ -54,6 +54,16 @@ export function App() {
     setTab("map");
   };
   const [briefingDismissed, setBriefingDismissed] = useState(false);
+  const [briefingOpen, setBriefingOpen] = useState(false);
+  const [headerOpen, setHeaderOpen] = useState(false);
+  const [sheetY, setSheetY] = useState(0);
+  const [sheetDragging, setSheetDragging] = useState(false);
+  const sheetStart = useRef<number | null>(null);
+  const navRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    navRef.current?.querySelector('[aria-pressed="true"]')
+      ?.scrollIntoView({ inline: "center", block: "nearest", behavior: "smooth" });
+  }, [tab]);
 
   const onData = (d: StateData) => {
     qc.setQueryData(["state"], d);
@@ -138,35 +148,55 @@ export function App() {
       <SafeAreaTopScrim backgroundColor="var(--bg)" />
       {/* header */}
       <header className="z-20 border-b border-[var(--border)] bg-[#12163a]/95 px-3 pb-2 pt-1 backdrop-blur">
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-          <div className="min-w-0">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+          <div className="order-1 min-w-0">
             <span className="font-display text-lg font-black tracking-wide text-[var(--accent)]">{state.name}</span>
             <span className="ml-2 text-xs text-[var(--dim)]">
               {state.year} 年 · {SEASONS[state.season]}季 · {ERAS[maxEra]}
             </span>
           </div>
-          <div className="flex flex-wrap gap-x-3 text-xs text-[var(--dim)]">
-            <span>人口 <b className="text-[var(--text)]">{fmt(totalPop)}</b></span>
+          {/* primary stats: always visible; on phones they share a row with step controls */}
+          <div className="order-3 flex w-full items-center gap-x-3 text-xs text-[var(--dim)] md:order-2 md:w-auto">
+            <span className="shrink-0">人口 <b className="text-[var(--text)]">{fmt(totalPop)}</b></span>
+            <span className="min-w-0 truncate">{state.offlineEnabled
+              ? <>自动演化 <b className="text-[var(--teal)]">进行中</b>
+                  <span className="hidden md:inline">{state.lastAutoAt
+                    ? ` · 上次${new Date(state.lastAutoAt).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}推进${state.lastAutoSeasons < 4 ? `${state.lastAutoSeasons}季` : `${(state.lastAutoSeasons / 4).toFixed(state.lastAutoSeasons % 4 ? 1 : 0)}年`}`
+                    : " · 每10分钟约1年"}</span></>
+              : <>自动演化 <b className="text-red-300">已暂停</b></>}</span>
+            <span className="ml-auto flex shrink-0 items-center gap-1.5 md:hidden">
+              <button type="button" aria-label="切换时间流速（每步推进的季节数）"
+                onClick={() => setSpeed(speed === 1 ? 4 : speed === 4 ? 20 : speed === 20 ? 80 : 1)}
+                className="rounded-full border border-[var(--border)] px-2.5 text-sm text-[var(--text)]">
+                {speed === 1 ? "1季/步" : speed === 4 ? "1年/步" : speed === 20 ? "5年/步" : "20年/步"}
+              </button>
+              <button type="button" aria-label="推进一个季节" disabled={busy}
+                onClick={() => stepMut.mutate(1)}
+                className="rounded-full border border-[var(--border)] px-2.5 text-sm text-[var(--text)] disabled:opacity-40">+1季</button>
+              <button type="button" aria-label="推进十年" disabled={busy}
+                onClick={() => tickMut.mutate(10)}
+                className="rounded-full border border-[var(--border)] px-2.5 text-sm text-[var(--text)] disabled:opacity-40">+10年</button>
+            </span>
+          </div>
+          {/* secondary stats: expanded on phones, always shown on wider screens */}
+          <div className={`order-4 w-full flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-[var(--dim)] md:order-2 md:flex md:w-auto ${headerOpen ? "flex" : "hidden"}`}>
             <span>文明 <b className="text-[var(--text)]">{alive.length}</b></span>
             <span>部落 <b className="text-[var(--text)]">{(state.tribes ?? []).filter((t) => t.alive).length}</b></span>
             <span>国家 <b className="text-[var(--accent)]">{nationCount}</b></span>
-            <span className="hidden sm:inline">原始科技 <b className="text-[var(--teal)]">
+            <span>原始科技 <b className="text-[var(--teal)]">
               {Math.max(0, ...(state.tribes ?? []).filter((t) => t.alive).map((t) =>
                 TECH_DEFS.filter((d) => (t.techs[d.id]?.m ?? 0) >= 22).length))}/12</b></span>
-            <span className="hidden md:inline">宗教 <b className="text-[var(--text)]">{(state.religions ?? []).filter((x) => x.alive).length}</b></span>
-            <span className="hidden md:inline">奇观 <b className="text-[var(--accent)]">{(state.wonders ?? []).filter((w) => w.phase === "done").length}</b></span>
+            <span>宗教 <b className="text-[var(--text)]">{(state.religions ?? []).filter((x) => x.alive).length}</b></span>
+            <span>奇观 <b className="text-[var(--accent)]">{(state.wonders ?? []).filter((w) => w.phase === "done").length}</b></span>
             <span>造物主传说 <b className="text-[var(--accent)]">{Math.round(state.creatorMyth)}%</b></span>
-            <span className="hidden sm:inline">气候 <b className="text-[var(--text)]">
+            <span>气候 <b className="text-[var(--text)]">
               {state.climate > 0.25 ? "温暖期" : state.climate < -0.25 ? "寒冷期" : "温和"}</b></span>
-            <span className="hidden sm:inline">种子 {state.seed}</span>
-            <span>{state.offlineEnabled
-              ? <>自动演化 <b className="text-[var(--teal)]">进行中</b>
-                  {state.lastAutoAt
-                    ? ` · 上次${new Date(state.lastAutoAt).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}推进${state.lastAutoSeasons < 4 ? `${state.lastAutoSeasons}季` : `${(state.lastAutoSeasons / 4).toFixed(state.lastAutoSeasons % 4 ? 1 : 0)}年`}`
-                    : " · 每10分钟约1年"}</>
-              : <>自动演化 <b className="text-red-300">已暂停</b></>}</span>
+            <span>种子 {state.seed}</span>
+            <button type="button" aria-label="推进一百年" disabled={busy}
+              onClick={() => tickMut.mutate(100)}
+              className="rounded-full border border-[var(--border)] px-2.5 text-sm text-[var(--text)] disabled:opacity-40 md:hidden">+100年</button>
           </div>
-          <div className="ml-auto flex items-center gap-1.5">
+          <div className="order-2 ml-auto flex items-center gap-1.5 md:order-3">
             <button type="button" aria-label={playing ? "暂停时间" : "播放时间"}
               onClick={() => setPlaying(!playing)}
               className="rounded-full bg-[var(--accent)] px-3 text-sm font-bold text-[var(--on-accent)]">
@@ -174,18 +204,23 @@ export function App() {
             </button>
             <button type="button" aria-label="切换时间流速（每步推进的季节数）"
               onClick={() => setSpeed(speed === 1 ? 4 : speed === 4 ? 20 : speed === 20 ? 80 : 1)}
-              className="rounded-full border border-[var(--border)] px-2.5 text-sm">
+              className="hidden rounded-full border border-[var(--border)] px-2.5 text-sm md:inline-block">
               {speed === 1 ? "1季/步" : speed === 4 ? "1年/步" : speed === 20 ? "5年/步" : "20年/步"}
             </button>
             <button type="button" aria-label="推进一个季节" disabled={busy}
               onClick={() => stepMut.mutate(1)}
-              className="rounded-full border border-[var(--border)] px-2.5 text-sm disabled:opacity-40">+1季</button>
+              className="hidden rounded-full border border-[var(--border)] px-2.5 text-sm disabled:opacity-40 md:inline-block">+1季</button>
             <button type="button" aria-label="推进十年" disabled={busy}
               onClick={() => tickMut.mutate(10)}
-              className="rounded-full border border-[var(--border)] px-2.5 text-sm disabled:opacity-40">+10年</button>
+              className="hidden rounded-full border border-[var(--border)] px-2.5 text-sm disabled:opacity-40 md:inline-block">+10年</button>
             <button type="button" aria-label="推进一百年" disabled={busy}
               onClick={() => tickMut.mutate(100)}
-              className="rounded-full border border-[var(--border)] px-2.5 text-sm disabled:opacity-40">+100年</button>
+              className="hidden rounded-full border border-[var(--border)] px-2.5 text-sm disabled:opacity-40 md:inline-block">+100年</button>
+            <button type="button" aria-label={headerOpen ? "收起世界指标" : "展开世界指标"}
+              aria-expanded={headerOpen} onClick={() => setHeaderOpen(!headerOpen)}
+              className="rounded-full border border-[var(--border)] px-2.5 text-sm md:hidden">
+              {headerOpen ? "收起 ⌃" : "指标 ⌄"}
+            </button>
           </div>
         </div>
         {busy && <p className="mt-1 text-xs text-[var(--teal)]" role="status">世界演化中…</p>}
@@ -194,9 +229,15 @@ export function App() {
       {state.briefing && !briefingDismissed && (
         <div className="z-20 mx-3 mt-2 rounded-2xl border border-[var(--accent)]/50 bg-[#262052]/90 p-3 text-sm">
           <div className="flex items-start justify-between gap-2">
-            <p className="whitespace-pre-line leading-relaxed">{state.briefing}</p>
-            <button type="button" aria-label="关闭简报" onClick={() => setBriefingDismissed(true)}
-              className="shrink-0 rounded-full border border-[var(--border)] px-2 text-xs">知道了</button>
+            <p className={`whitespace-pre-line leading-relaxed md:line-clamp-none ${briefingOpen ? "" : "line-clamp-2"}`}>{state.briefing}</p>
+            <span className="flex shrink-0 flex-col gap-1.5 md:flex-row">
+              <button type="button" aria-label={briefingOpen ? "收起简报" : "展开简报"}
+                aria-expanded={briefingOpen} onClick={() => setBriefingOpen(!briefingOpen)}
+                className="rounded-full border border-[var(--border)] px-2 text-xs md:hidden">
+                {briefingOpen ? "收起" : "展开"}</button>
+              <button type="button" aria-label="关闭简报" onClick={() => setBriefingDismissed(true)}
+                className="rounded-full border border-[var(--border)] px-2 text-xs">知道了</button>
+            </span>
           </div>
         </div>
       )}
@@ -233,7 +274,7 @@ export function App() {
               const near = [...alive].sort((a, b) => distTo(a) - distTo(b))[0];
               if (near && distTo(near) < near.territory + 2) setSelectedCivId(near.id);
             }} />
-          <div className="pointer-events-none absolute left-3 top-3 rounded-full bg-black/45 px-3 py-1 text-xs text-white/85">
+          <div className="pointer-events-none absolute left-3 top-3 hidden rounded-full bg-black/45 px-3 py-1 text-xs text-white/85 lg:block">
             拖动 360° 旋转 · 点击居民 / 部落营地 / 土地查看详情 · 居民会自己劳动、建设与探索
           </div>
           {!tile && selectedResident && (
@@ -304,7 +345,7 @@ export function App() {
             </div>
           )}
           {tile && (
-            <div className="absolute bottom-3 left-3 max-w-[86%] rounded-2xl bg-[#12163a]/92 p-3 text-sm shadow-xl backdrop-blur">
+            <div className="absolute bottom-3 left-3 right-3 rounded-2xl bg-[#12163a]/92 p-3 text-sm shadow-xl backdrop-blur sm:right-auto sm:max-w-[86%]">
               <p>
                 <b>{tileBiome ? BIOME_CN[tileBiome] : "未知"}</b>
                 <span className="text-[var(--dim)]"> · 坐标 ({tile.x}, {tile.y})</span>
@@ -371,7 +412,32 @@ export function App() {
         </section>
 
         {tab !== "map" && (
-          <aside className="scroll-thin absolute inset-x-0 bottom-0 z-10 max-h-[64%] overflow-y-auto rounded-t-3xl border-t border-[var(--border)] bg-[var(--surface)]/97 p-4 shadow-2xl backdrop-blur lg:static lg:max-h-none lg:w-[410px] lg:shrink-0 lg:rounded-none lg:border-l lg:border-t-0">
+          <aside
+            style={{ "--sheet-y": `${sheetY}px` } as CSSProperties}
+            className={`sheet-panel scroll-thin absolute inset-x-0 bottom-0 z-10 max-h-[82%] translate-y-[var(--sheet-y)] overflow-y-auto overscroll-contain rounded-t-3xl border-t border-[var(--border)] bg-[var(--surface)]/97 px-4 pb-8 pt-1 shadow-2xl backdrop-blur lg:static lg:max-h-none lg:w-[410px] lg:shrink-0 lg:translate-y-0 lg:rounded-none lg:border-l lg:border-t-0 lg:p-4 ${sheetDragging ? "" : "transition-transform duration-200"}`}>
+            <div className="relative flex touch-none items-center justify-center py-2.5 lg:hidden"
+              role="button" aria-label="下滑收起面板" tabIndex={0}
+              onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setTab("map"); } }}
+              onPointerDown={(e) => {
+                sheetStart.current = e.clientY; setSheetDragging(true);
+                (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+              }}
+              onPointerMove={(e) => {
+                if (sheetStart.current == null) return;
+                setSheetY(Math.max(0, e.clientY - sheetStart.current));
+              }}
+              onPointerUp={() => {
+                setSheetDragging(false);
+                if (sheetY > 90) setTab("map");
+                setSheetY(0); sheetStart.current = null;
+              }}
+              onPointerCancel={() => { setSheetDragging(false); setSheetY(0); sheetStart.current = null; }}>
+              <span className="h-1.5 w-12 rounded-full bg-[var(--dim)]/60" aria-hidden />
+              <button type="button" aria-label="收起面板，回到地图"
+                onClick={() => setTab("map")}
+                onPointerDown={(e) => e.stopPropagation()}
+                className="absolute right-0 flex h-9 w-9 items-center justify-center rounded-full border border-[var(--border)] text-sm">✕</button>
+            </div>
             {tab === "tribes" && (
               <TribesPanel state={state} selectedId={selectedTribeId}
                 onSelect={(id) => {
@@ -447,20 +513,24 @@ export function App() {
       </main>
 
       {/* tab bar */}
-      <nav className="z-20 border-t border-[var(--border)] bg-[#12163a] pb-safe" aria-label="主导航">
-        <div className="mx-auto grid max-w-2xl grid-cols-10">
+      <nav ref={navRef} className="z-20 border-t border-[var(--border)] bg-[#12163a] pb-safe" aria-label="主导航">
+        <div className="no-scrollbar flex overflow-x-auto lg:mx-auto lg:grid lg:max-w-2xl lg:grid-cols-10 lg:overflow-visible">
           {([
             ["map", "🗺 地图"], ["tribes", "🏕 部落"], ["people", "👥 居民"],
             ["society", "🧬 社会"], ["observe", "🔭 观察"], ["states", "👑 国家"],
             ["civs", "♜ 文明"], ["history", "📚 百科"],
             ["god", "✦ 神明"], ["world", "🌍 世界"],
-          ] as [Tab, string][]).map(([t, label]) => (
-            <button key={t} type="button" aria-label={label} aria-pressed={tab === t}
-              onClick={() => setTab(t)}
-              className={`py-2.5 text-[10px] sm:text-sm ${tab === t ? "font-bold text-[var(--accent)]" : "text-[var(--dim)]"}`}>
-              {label}
-            </button>
-          ))}
+          ] as [Tab, string][]).map(([t, label]) => {
+            const [icon, text] = label.split(" ");
+            return (
+              <button key={t} type="button" aria-label={label} aria-pressed={tab === t}
+                onClick={() => { setTab(t); setSheetY(0); }}
+                className={`flex min-h-[3.25rem] min-w-[4.25rem] shrink-0 flex-col items-center justify-center gap-0.5 px-1 py-1.5 text-[11px] lg:min-h-0 lg:min-w-0 lg:flex-row lg:gap-1 lg:py-2.5 lg:text-sm ${tab === t ? "font-bold text-[var(--accent)]" : "text-[var(--dim)]"}`}>
+                <span className="text-base leading-none lg:text-sm" aria-hidden>{icon}</span>
+                <span>{text}</span>
+              </button>
+            );
+          })}
         </div>
       </nav>
     </div>
