@@ -8,15 +8,23 @@
 
 ## 截图
 
-| 文明百科 · 世界历史 | 文明百科 · 宗教 |
-| --- | --- |
-| ![永久历史档案与世界历史](docs/images/encyclopedia-history.jpg) | ![由居民创立的宗教档案](docs/images/encyclopedia-religion.jpg) |
+### 电脑版
 
-| 宗教图层 | 文化图层 |
+| 离线演化简报 | 文明百科 · 世界历史 |
 | --- | --- |
-| ![宗教传播图层](docs/images/religion-layer.jpg) | ![文化传播图层](docs/images/culture-layer.jpg) |
+| ![离线演化简报](docs/images/offline-briefing.jpg) | ![永久历史档案与世界历史](docs/images/encyclopedia-history.jpg) |
 
-![世界观察：部落外交、贸易与冲突](docs/images/observation.jpg)
+| 文明百科 · 宗教 | 宗教图层 |
+| --- | --- |
+| ![由居民创立的宗教档案](docs/images/encyclopedia-religion.jpg) | ![宗教传播图层](docs/images/religion-layer.jpg) |
+
+![昼侧星球与文明百科](docs/images/daytime-encyclopedia.jpg)
+
+### 手机版
+
+| 星球与离线简报 | 宗教图层 | 世界观察 |
+| --- | --- | --- |
+| ![手机版星球](docs/images/mobile-planet.jpg) | ![手机版宗教图层](docs/images/mobile-religion.jpg) | ![手机版世界观察](docs/images/mobile-observation.jpg) |
 
 ## 玩法概览
 
