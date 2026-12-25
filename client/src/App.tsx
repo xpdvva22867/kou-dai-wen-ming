@@ -19,12 +19,13 @@ import { SocietyPanel, wealthOf } from "./SocietyPanel";
 import { EncyclopediaPanel } from "./EncyclopediaPanel";
 import { StatePanel } from "./StatePanel";
 import { ObservePanel } from "./ObservePanel";
+import { EmpirePanel } from "./EmpirePanel";
 import { PlanetMap, type FocusTarget } from "./PlanetMap";
 
 type StateData = ApiResponse<typeof api, "getState">;
 type GodKind = "bless" | "plague" | "meteor" | "quake" | "grantTech" | "grantWealth"
   | "addPop" | "miracle" | "peace" | "war" | "createCiv" | "creature" | "ruin" | "terraform";
-type Tab = "map" | "tribes" | "people" | "society" | "observe" | "states" | "civs" | "history" | "god" | "world";
+type Tab = "map" | "tribes" | "people" | "society" | "observe" | "states" | "empire" | "civs" | "history" | "god" | "world";
 
 const SEASONS = ["春", "夏", "秋", "冬"];
 const BIOME_CN: Record<string, string> = {
@@ -367,7 +368,49 @@ export function App() {
                   Math.abs(w.x - tile.x) <= 1 && Math.abs(w.y - tile.y) <= 1);
                 const ruin = (state.ruins ?? []).find((x) =>
                   Math.abs(x.x - tile.x) <= 1 && Math.abs(x.y - tile.y) <= 1);
+                const province = tileOwnerTribe
+                  ? (state.provinces ?? []).find((p) =>
+                      p.dissolvedYear == null &&
+                      p.tribeIds.includes(tileOwnerTribe.id))
+                  : undefined;
+                const nearArmies = (state.armies ?? []).filter((a) =>
+                  a.size > 0 && Math.abs(a.x - tile.x) <= 1 &&
+                  Math.abs(a.y - tile.y) <= 1);
+                const nearShips = (state.ships ?? []).filter((sh) =>
+                  sh.phase !== "wrecked" &&
+                  Math.abs(sh.x - tile.x) <= 1 &&
+                  Math.abs(sh.y - tile.y) <= 1);
+                const overseasHere = tileOwnerTribe
+                  ? (state.overseas ?? []).find((o) =>
+                      o.alive && o.tribeId === tileOwnerTribe.id)
+                  : undefined;
+                const roadHere = (state.roads ?? []).find((rd) =>
+                  rd.cell === tile.y * W + tile.x);
                 return (<>
+                  {province && <p className="mt-1 text-xs text-[var(--dim)]">
+                    行政区划：{province.name}（首府{province.capitalName}
+                    {province.governorName
+                      ? `，长官${province.governorName}` : ""}
+                    ，自治{Math.round(province.autonomy)} ·
+                    忠诚{Math.round(province.loyalty)} ·
+                    治理难度{Math.round(province.governDifficulty)}）
+                  </p>}
+                  {overseasHere && <p className="mt-1 text-xs text-[#a3e635]">
+                    海外聚落：{overseasHere.name}（{overseasHere.foundedYear}年建立，
+                    本地认同{Math.round(overseasHere.identity)} ·
+                    自治{Math.round(overseasHere.autonomy)}）
+                  </p>}
+                  {nearArmies.length > 0 && <p className="mt-1 text-xs text-[#ffb09a]">
+                    驻军：{nearArmies.map((a) =>
+                      `${a.name} ${a.size}人${a.commanderName ? `（${a.commanderName}）` : ""}`).join("、")}
+                  </p>}
+                  {nearShips.length > 0 && <p className="mt-1 text-xs text-[#bef0e6]">
+                    船只：{nearShips.map((sh) =>
+                      `${sh.name}（${sh.ownerName}，船员${sh.crewIds.length}人，耐久${Math.round(sh.durability)}）`).join("、")}
+                  </p>}
+                  {roadHere && <p className="mt-1 text-xs text-[var(--dim)]">
+                    道路：{["", "土路", "石路", "驿道"][roadHere.q]}（{roadHere.builtYear}年建成）
+                  </p>}
                   {wonder && <p className="mt-1 text-xs text-[var(--accent)]">
                     奇观：{wonder.name}（{wonder.builderName}主持，{wonder.startedYear}年立项
                     {wonder.completedYear ? `，${wonder.completedYear}年建成` : ""}，完好度{Math.round(wonder.condition)}%）
@@ -481,6 +524,11 @@ export function App() {
                 onTribe={(id) => { setSelectedTribeId(id); setTab("tribes"); }}
                 onResident={(id) => { setSelectedResidentId(id); setTab("people"); }} />
             )}
+            {tab === "empire" && (
+              <EmpirePanel state={state} onLocate={locate}
+                onTribe={(id) => { setSelectedTribeId(id); setTab("tribes"); }}
+                onResident={(id) => { setSelectedResidentId(id); setTab("people"); }} />
+            )}
             {tab === "civs" && (
               <CivsPanel state={state} selectedId={selectedCiv?.id ?? null}
                 onSelect={(id) => setSelectedCivId(id)} onLocate={locate}
@@ -514,10 +562,11 @@ export function App() {
 
       {/* tab bar */}
       <nav ref={navRef} className="z-20 border-t border-[var(--border)] bg-[#12163a] pb-safe" aria-label="主导航">
-        <div className="no-scrollbar flex overflow-x-auto lg:mx-auto lg:grid lg:max-w-2xl lg:grid-cols-10 lg:overflow-visible">
+        <div className="no-scrollbar flex overflow-x-auto lg:mx-auto lg:grid lg:max-w-2xl lg:grid-cols-11 lg:overflow-visible">
           {([
             ["map", "🗺 地图"], ["tribes", "🏕 部落"], ["people", "👥 居民"],
             ["society", "🧬 社会"], ["observe", "🔭 观察"], ["states", "👑 国家"],
+            ["empire", "🏛 帝国纪元"],
             ["civs", "♜ 文明"], ["history", "📚 百科"],
             ["god", "✦ 神明"], ["world", "🌍 世界"],
           ] as [Tab, string][]).map(([t, label]) => {
@@ -1185,7 +1234,7 @@ function CivsPanel({ state, selectedId, onSelect, onLocate, onTribe }: {
             <Bar label="粮食" value={civ.food} max={Math.max(civ.pop * 2.2, 1)} color="#7bc96f" />
             <Bar label="财富" value={civ.wealth} max={Math.max(civ.pop * 2, 100)} color="#f2c14e" />
             <Bar label="时代评分" value={civ.eraScore ?? 0}
-              max={ERA_SCORE[Math.min(4, (civ.eraIdx ?? 0) + 1)] ?? 100} color="#2e9be4" />
+              max={ERA_SCORE[Math.min(7, (civ.eraIdx ?? 0) + 1)] ?? 100} color="#2e9be4" />
             <Bar label="科技" value={civ.eraParts?.tech ?? 0} color="#2e9be4" />
             <Bar label="生产力" value={civ.eraParts?.prod ?? 0} color="#7bc96f" />
             <Bar label="经济" value={civ.eraParts?.econ ?? 0} color="#f2c14e" />

@@ -18,12 +18,12 @@ import {
 // history. Entries cross-link (religion -> founder -> tribe -> nation…).
 
 type Section = "history" | "nations" | "religions" | "languages" | "tech"
-  | "figures" | "works" | "academia" | "wonders" | "ruins";
+  | "figures" | "works" | "academia" | "wonders" | "ruins" | "empire";
 const SECTIONS: [Section, string][] = [
   ["history", "世界历史"], ["nations", "国家档案"], ["religions", "宗教百科"],
   ["languages", "语言谱系"], ["tech", "科技百科"], ["figures", "历史人物"],
   ["works", "文学与艺术"], ["academia", "学术思想"], ["wonders", "世界奇观"],
-  ["ruins", "文明遗迹"],
+  ["ruins", "文明遗迹"], ["empire", "帝国与航海"],
 ];
 
 const fmt = (n: number) => Math.round(n).toLocaleString("zh-CN");
@@ -103,6 +103,10 @@ export function EncyclopediaPanel({ state, onTribe, onResident, onState, onLocat
         )}
         {section === "ruins" && (
           <Ruins state={state} selId={selId} go={go} onLocate={onLocate} />
+        )}
+        {section === "empire" && (
+          <EmpireEntries state={state} onLocate={onLocate}
+            onResident={onResident} onState={onState} />
         )}
       </div>
     </div>
@@ -784,6 +788,127 @@ function Ruins({ state, selId, go, onLocate }: {
           </Card>
         );
       })}
+    </div>
+  );
+}
+
+
+/** Empire & seafaring entries: provinces, ships, companies, discoveries —
+ *  all read live from simulation state, cross-linked to people/places. */
+function EmpireEntries({ state, onLocate, onResident, onState }: {
+  state: WorldState;
+  onLocate: (x: number, y: number) => void;
+  onResident: (id: number) => void;
+  onState: (id: number) => void;
+}) {
+  const nations = (state.states ?? []).filter((n) => n.alive);
+  const provinces = (state.provinces ?? [])
+    .filter((p) => p.dissolvedYear == null);
+  const ships = (state.ships ?? []).filter((s) => s.phase !== "wrecked");
+  const wrecked = (state.ships ?? []).filter((s) => s.phase === "wrecked");
+  const companies = (state.companies ?? []);
+  const overseas = (state.overseas ?? []);
+  const empty = !nations.length && !ships.length && !companies.length;
+  if (empty) {
+    return (
+      <p className="rounded-2xl bg-[var(--surface2)]/60 p-3 text-sm leading-relaxed text-[var(--dim)]">
+        帝国、行省、船舶与商业组织的档案将在它们真实诞生后出现在这里：
+        国家凭五维条件建国、凭领土人口行政经济文化称帝；船只由真实材料
+        与船匠建造；商会公司由商人出资组建。
+      </p>
+    );
+  }
+  return (
+    <div className="space-y-2">
+      {nations.map((n) => (
+        <Card key={`n${n.id}`}
+          title={`${n.isEmpire ? "👑 " : ""}${n.name}`}
+          sub={`${n.isEmpire ? "帝国" : "国家"} · 人口${fmt(n.pop)} · 国力${Math.round(n.powerScore ?? 0)}`}
+          onClick={() => onState(n.id)}>
+          <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+            行省{provinces.filter((p) => p.nationId === n.id).length}处 ·
+            军队{(state.armies ?? []).filter((a) => a.nationId === n.id && a.size > 0)
+              .reduce((a, u) => a + u.size, 0)}人 ·
+            船只{ships.filter((s) => s.nationId === n.id).length}艘
+            {n.powerTags?.length ? ` · ${n.powerTags.join(" / ")}` : ""}
+          </p>
+        </Card>
+      ))}
+      {provinces.slice(0, 30).map((p) => (
+        <Card key={`p${p.id}`} title={p.name}
+          sub={`首府${p.capitalName} · 人口${fmt(p.pop)}`}
+          onClick={() => onLocate(p.x, p.y)}>
+          <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+            {p.cultureNote}；{p.resourcesNote}。自治{Math.round(p.autonomy)} ·
+            忠诚{Math.round(p.loyalty)} · 动荡{Math.round(p.unrest)}
+            {p.governorName ? (
+              <>
+                {" "}· 长官{" "}
+                <button type="button" aria-label={`查看长官${p.governorName}`}
+                  onClick={() => p.governorId != null && onResident(p.governorId)}
+                  className="font-bold text-[var(--text)] underline">
+                  {p.governorName}
+                </button>
+              </>
+            ) : ""}
+          </p>
+        </Card>
+      ))}
+      {[...ships, ...wrecked].slice(0, 30).map((sh) => (
+        <Card key={`s${sh.id}`} title={`⛵ ${sh.name}`}
+          sub={`${sh.ownerName} · 母港${sh.homePort}${sh.phase === "wrecked" ? " · 已沉没" : ""}`}
+          onClick={() => onLocate(sh.x, sh.y)}>
+          <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+            {sh.foundedYear}年建造 · 航程{fmt(sh.distanceSailed)}格 ·
+            远航{sh.voyages}次
+            {sh.captainName ? (
+              <>
+                {" "}· 船长{" "}
+                <button type="button" aria-label={`查看船长${sh.captainName}`}
+                  onClick={() => sh.captainId != null && onResident(sh.captainId)}
+                  className="font-bold text-[var(--text)] underline">
+                  {sh.captainName}
+                </button>
+              </>
+            ) : ""}
+            {sh.history.length ? `。${sh.history[sh.history.length - 1]}` : ""}
+          </p>
+        </Card>
+      ))}
+      {companies.slice(0, 20).map((c) => (
+        <Card key={`c${c.id}`} title={c.name}
+          sub={`${c.homeName} · ${c.foundedYear}年创立${c.alive ? "" : " · 已破产"}`}>
+          <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+            资产{fmt(c.assets)} · 成员{c.memberIds.length}人 ·
+            经营范围{Math.round(c.reach)}
+            {c.history.length ? `。${c.history[c.history.length - 1]}` : ""}
+          </p>
+        </Card>
+      ))}
+      {overseas.slice(0, 20).map((o) => (
+        <Card key={`o${o.id}`} title={`🌱 ${o.name}`}
+          sub={`${o.foundedYear}年建立${o.alive ? "" : " · 已独立/消亡"}`}
+          onClick={() => onLocate(o.x, o.y)}>
+          <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+            本地认同{Math.round(o.identity)} · 自治{Math.round(o.autonomy)} ·
+            对母国忠诚{Math.round(o.loyalty)}
+            {o.history.length ? `。${o.history[o.history.length - 1]}` : ""}
+          </p>
+        </Card>
+      ))}
+      {(state.geoTimeline ?? []).length > 0 && (
+        <Card title="🌍 地理大发现时间轴"
+          sub={`共${(state.geoTimeline ?? []).length}条`}>
+          <div className="mt-1 space-y-1 text-xs leading-relaxed text-[var(--dim)]">
+            {[...(state.geoTimeline ?? [])].reverse().slice(0, 15).map((g) => (
+              <p key={g.id}>
+                <span className="font-bold text-[var(--accent)]">{g.year}年</span>
+                {" "}{g.title}
+              </p>
+            ))}
+          </div>
+        </Card>
+      )}
     </div>
   );
 }

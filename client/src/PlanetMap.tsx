@@ -8,15 +8,21 @@ import {
 export type MapLayer = "terrain" | "power" | "state" | "city" | "density"
   | "era" | "diplomacy" | "trade" | "culture"
   | "religion" | "language" | "education" | "academia" | "wonders"
-  | "ruins" | "history";
+  | "ruins" | "history"
+  | "empire" | "military" | "transport" | "searoutes" | "ports"
+  | "known" | "overseas" | "influence" | "globalecon";
 const LAYERS: [MapLayer, string][] = [
   ["terrain", "地形"], ["power", "势力"], ["state", "国家"], ["city", "城市"],
   ["density", "人口"], ["era", "时代"], ["diplomacy", "外交"],
   ["trade", "贸易"], ["culture", "文化"], ["religion", "宗教"],
   ["language", "语言"], ["education", "教育"], ["academia", "学术"],
   ["wonders", "奇观"], ["ruins", "遗迹"], ["history", "历史势力"],
+  ["empire", "帝国行省"], ["military", "军事"], ["transport", "陆地交通"],
+  ["searoutes", "海洋航线"], ["ports", "港口船队"], ["known", "已知世界"],
+  ["overseas", "海外聚落"], ["influence", "国家影响力"],
+  ["globalecon", "全球经济"],
 ];
-const ERA_COLORS = ["#8a7a5c", "#7bc96f", "#e0a100", "#9aa7b8", "#d64f8a", "#7c5cd6"];
+const ERA_COLORS = ["#8a7a5c", "#7bc96f", "#e0a100", "#9aa7b8", "#d64f8a", "#7c5cd6", "#f2c14e", "#3fe0c5"];
 const WONDER_ICONS: Record<string, string> = {
   temple: "⛩", tomb: "⚰", palace: "🏯", library: "📚", statue: "🗿",
   observatory: "🔭", wall: "🧱", monument: "🗼", irrigation: "🌊",
@@ -26,6 +32,24 @@ function decodeRle(rle: string): number[] {
   for (const part of rle.split(",")) {
     const [id, count] = part.split(":").map(Number);
     for (let i = 0; i < (count ?? 0); i++) out.push(id ?? 0);
+  }
+  return out;
+}
+/** Decode a civilization's known-world bitset (server geography format). */
+const B64CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+function decodeKnownBits(encoded: string | undefined): Uint8Array {
+  const out = new Uint8Array(Math.ceil(W * H / 8));
+  if (!encoded) return out;
+  let acc = 0, bits = 0, idx = 0;
+  for (const ch of encoded) {
+    if (ch === "=") break;
+    const v = B64CHARS.indexOf(ch);
+    if (v < 0) continue;
+    acc = (acc << 6) | v; bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      if (idx < out.length) out[idx++] = (acc >> bits) & 255;
+    }
   }
   return out;
 }
@@ -484,6 +508,23 @@ export function PlanetMap({ state, selectedCivId, tile, onSelect, focus,
       const season = s.season;
       const tribeMap = new Map((s.tribes ?? []).map((t) => [t.id, t]));
       const civMap = new Map(alive.map((c) => [c.id, c]));
+      const nationMap = new Map((s.states ?? []).filter((n) => n.alive)
+        .map((n) => [n.id, n]));
+      const provinceByTribe = new Map<number, number>();
+      for (const p of s.provinces ?? []) {
+        if (p.dissolvedYear != null) continue;
+        for (const tid of p.tribeIds) provinceByTribe.set(tid, p.id);
+      }
+      const overseasTribes = new Set((s.overseas ?? [])
+        .filter((o) => o.alive).map((o) => o.tribeId));
+      // known-world layer: the selected civilization's own map of the
+      // world (or the most knowledgeable one) — unknown cells go dark
+      const knownCiv = alive.find((c) =>
+        c.id === selRef.current.selectedCivId) ??
+        [...alive].sort((a, b) =>
+          (b.knownCells ?? 0) - (a.knownCells ?? 0))[0];
+      const knownBits = layerRef.current === "known"
+        ? decodeKnownBits(knownCiv?.knownMap) : null;
 
       // ---- low-poly terrain facets ----
       for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
@@ -564,18 +605,29 @@ export function PlanetMap({ state, selectedCivId, tile, onSelect, focus,
                   ? heat(ownerTribe?.edu?.literacy ?? 0)
                   : layerNow === "academia"
                     ? heat(ownerTribe?.edu?.academia ?? 0)
-                    : layerNow === "state"
+                    : layerNow === "state" || layerNow === "empire"
                       ? ownerNation?.flag.color ?? "#5a5f8a"
-                      : layerNow === "era"
-                        ? ERA_COLORS[ownerCiv?.eraIdx ?? 0] as string
-                        : ownerCiv?.color ?? "#888888";
+                      : layerNow === "influence"
+                        ? heat(ownerNation?.influence ?? ownerNation?.powerScore ?? 0)
+                        : layerNow === "overseas"
+                          ? overseasTribes.has(ownerId)
+                            ? ownerCiv?.color ?? "#f2c14e" : "#5a5f8a"
+                          : layerNow === "era"
+                            ? ERA_COLORS[ownerCiv?.eraIdx ?? 0] as string
+                            : ownerCiv?.color ?? "#888888";
           const alpha = layerNow === "power" || layerNow === "culture" ||
               layerNow === "state" || layerNow === "era" ||
               layerNow === "religion" || layerNow === "language" ||
+              layerNow === "empire" || layerNow === "influence" ||
               layerNow === "history" ? "59"
             : layerNow === "education" || layerNow === "academia" ? "4d"
+            : layerNow === "overseas"
+              ? overseasTribes.has(ownerId) ? "8c" : "0d"
             : layerNow === "trade" || layerNow === "density" || layerNow === "city" ||
-              layerNow === "wonders" || layerNow === "ruins" ? "14"
+              layerNow === "wonders" || layerNow === "ruins" ||
+              layerNow === "military" || layerNow === "transport" ||
+              layerNow === "searoutes" || layerNow === "ports" ||
+              layerNow === "globalecon" || layerNow === "known" ? "14"
             : ownerCiv?.id === selRef.current.selectedCivId ? "2b" : "17";
           ctx.fillStyle = tint + alpha;
           ctx.beginPath();
@@ -586,17 +638,40 @@ export function PlanetMap({ state, selectedCivId, tile, onSelect, focus,
           ctx.closePath(); ctx.fill();
           // glowing border where this tribe's land ends
           if (y >= 2 && y < H - 2 && layerNow !== "trade") {
-            const ownerAt = (nx2: number, ny2: number) =>
-              (s.territoryMap ?? [])[ny2 * W + (((nx2 % W) + W) % W)] ?? 0;
+            const ownerAt = (nx2: number, ny2: number) => {
+              const tid = (s.territoryMap ?? [])[ny2 * W +
+                (((nx2 % W) + W) % W)] ?? 0;
+              // on the empire layer, borders follow provinces
+              return layerNow === "empire"
+                ? provinceByTribe.get(tid) ?? tid : tid;
+            };
+            const myBorderId = layerNow === "empire"
+              ? provinceByTribe.get(ownerId) ?? ownerId : ownerId;
             ctx.strokeStyle = tint + (layerNow === "terrain" ? "aa" : "e6");
             // state borders follow nations, not tribes
             ctx.lineWidth = layerNow === "terrain" ? 1.1 : 1.7;
             ctx.beginPath();
-            if (ownerAt(x + 1, y) !== ownerId) { ctx.moveTo(px[i10] as number, py[i10] as number); ctx.lineTo(px[i11] as number, py[i11] as number); }
-            if (ownerAt(x, y + 1) !== ownerId) { ctx.moveTo(px[i01] as number, py[i01] as number); ctx.lineTo(px[i11] as number, py[i11] as number); }
-            if (ownerAt(x - 1, y) !== ownerId) { ctx.moveTo(px[i00] as number, py[i00] as number); ctx.lineTo(px[i01] as number, py[i01] as number); }
-            if (ownerAt(x, y - 1) !== ownerId) { ctx.moveTo(px[i00] as number, py[i00] as number); ctx.lineTo(px[i10] as number, py[i10] as number); }
+            if (ownerAt(x + 1, y) !== myBorderId) { ctx.moveTo(px[i10] as number, py[i10] as number); ctx.lineTo(px[i11] as number, py[i11] as number); }
+            if (ownerAt(x, y + 1) !== myBorderId) { ctx.moveTo(px[i01] as number, py[i01] as number); ctx.lineTo(px[i11] as number, py[i11] as number); }
+            if (ownerAt(x - 1, y) !== myBorderId) { ctx.moveTo(px[i00] as number, py[i00] as number); ctx.lineTo(px[i01] as number, py[i01] as number); }
+            if (ownerAt(x, y - 1) !== myBorderId) { ctx.moveTo(px[i00] as number, py[i00] as number); ctx.lineTo(px[i10] as number, py[i10] as number); }
             ctx.stroke();
+          }
+        }
+
+        // known-world layer: what this civilization has never seen
+        // stays dark — the creator sees all, the residents do not
+        if (knownBits) {
+          const cell = y * W + x;
+          const known = ((knownBits[cell >> 3] ?? 0) >> (cell & 7)) & 1;
+          if (!known) {
+            ctx.fillStyle = "rgba(6,8,26,0.78)";
+            ctx.beginPath();
+            ctx.moveTo(px[i00] as number, py[i00] as number);
+            ctx.lineTo(px[i10] as number, py[i10] as number);
+            ctx.lineTo(px[i11] as number, py[i11] as number);
+            ctx.lineTo(px[i01] as number, py[i01] as number);
+            ctx.closePath(); ctx.fill();
           }
         }
 
@@ -972,6 +1047,235 @@ export function PlanetMap({ state, selectedCivId, tile, onSelect, focus,
         ctx.font = "bold 13px sans-serif";
         ctx.textAlign = "center";
         ctx.fillText(`${snaps[idx]?.year ?? ""}年势力范围`, sizeRef.current.w / 2, 24);
+      }
+      // ---- empire-era overlays: real paths, armies, ships, ports ----
+      const drawPath = (cells: number[], style: string, width: number,
+          dash: number[] = []) => {
+        if (cells.length < 2) return;
+        ctx.strokeStyle = style;
+        ctx.lineWidth = width;
+        ctx.setLineDash(dash);
+        ctx.beginPath();
+        let started = false;
+        for (const cell of cells) {
+          const q = project((cell % W) + 0.5, Math.floor(cell / W) + 0.5,
+            0.022);
+          if (q.z < 0.04) { started = false; continue; }
+          if (!started) { ctx.moveTo(q.x, q.y); started = true; }
+          else ctx.lineTo(q.x, q.y);
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+      };
+      const label = (x: number, y: number, text: string,
+          color = "rgba(238,240,255,0.96)", bold = true) => {
+        const q = project(x + 0.5, y + 0.5, 0.045);
+        if (q.z < 0.05) return;
+        ctx.fillStyle = "rgba(10,12,34,0.72)";
+        ctx.font = `${bold ? "bold " : ""}10px sans-serif`;
+        const wText = ctx.measureText(text).width + 10;
+        ctx.beginPath();
+        ctx.roundRect(q.x - wText / 2, q.y - 30, wText, 16, 7);
+        ctx.fill();
+        ctx.fillStyle = color;
+        ctx.textAlign = "center";
+        ctx.fillText(text, q.x, q.y - 19);
+      };
+      const SHIP_ICONS: Record<string, string> = {
+        fishing: "🎣", merchant: "⛵", ocean: "🚢", explorer: "🧭",
+        warship: "⚔️",
+      };
+      if (layerNow === "transport" || layerNow === "globalecon") {
+        // roads: width by quality, built from real traffic demand
+        for (const road of s.roads ?? []) {
+          const q = project((road.cell % W) + 0.5,
+            Math.floor(road.cell / W) + 0.5, 0.02);
+          if (q.z < 0.04) continue;
+          ctx.fillStyle = road.q >= 3 ? "rgba(242,193,78,0.95)"
+            : road.q === 2 ? "rgba(238,214,160,0.85)"
+            : "rgba(210,190,150,0.6)";
+          ctx.beginPath();
+          ctx.arc(q.x, q.y, 1.6 + road.q * 1.1, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        for (const caravan of s.caravans ?? []) {
+          if (caravan.bySea) continue;
+          if (caravan.path?.length) {
+            drawPath(caravan.path, "rgba(242,193,78,0.55)", 1.6, [5, 4]);
+          }
+          const q = project(caravan.x + 0.5, caravan.y + 0.5, 0.03);
+          if (q.z >= 0.05) {
+            ctx.font = "12px sans-serif";
+            ctx.textAlign = "center";
+            ctx.fillText("🐫", q.x, q.y - 4);
+          }
+        }
+      }
+      if (layerNow === "searoutes" || layerNow === "ports" ||
+          layerNow === "globalecon") {
+        for (const caravan of s.caravans ?? []) {
+          if (caravan.bySea && caravan.path?.length) {
+            drawPath(caravan.path, "rgba(63,224,197,0.5)", 1.6, [5, 4]);
+          }
+        }
+        for (const ship of s.ships ?? []) {
+          if (ship.phase === "wrecked") continue;
+          if (layerNow === "searoutes" && ship.path?.length) {
+            drawPath(ship.path,
+              ship.mission === "explore"
+                ? "rgba(163,230,53,0.65)" : "rgba(63,224,197,0.6)",
+              1.8, [6, 4]);
+          }
+          const q = project(ship.x + 0.5, ship.y + 0.5, 0.035);
+          if (q.z < 0.05) continue;
+          ctx.font = ship.kind === "ocean" ? "16px sans-serif"
+            : "13px sans-serif";
+          ctx.textAlign = "center";
+          ctx.fillText(SHIP_ICONS[ship.kind] ?? "⛵", q.x, q.y - 4);
+          if (layerNow === "ports" && v.zoom > 1.35) {
+            label(ship.x, ship.y,
+              `${ship.name} · ${ship.captainName ?? "无船长"}`,
+              "rgba(190,240,230,0.96)", false);
+          }
+        }
+      }
+      if (layerNow === "ports" || layerNow === "globalecon" ||
+          layerNow === "transport") {
+        for (const tribe of tribeAlive) {
+          const isPort = (tribe.urban?.buildings.port ?? 0) > 0;
+          if (!isPort && layerNow !== "transport") continue;
+          if (!isPort) continue;
+          const q = project(tribe.x + 0.5, tribe.y + 0.5, 0.04);
+          if (q.z < 0.05) continue;
+          ctx.font = "15px sans-serif";
+          ctx.textAlign = "center";
+          ctx.fillText("⚓", q.x, q.y - 12);
+          label(tribe.x, tribe.y,
+            `${tribe.cityName}港 · 市场${Math.round(tribe.market ?? 0)}`,
+            "rgba(190,240,230,0.96)", false);
+        }
+      }
+      if (layerNow === "military") {
+        const perTribe = new Map<number, number>();
+        for (const army of s.armies ?? []) {
+          if (army.size <= 0) continue;
+          const home = tribeMap.get(army.homeTribeId);
+          if (!home) continue;
+          const idx = perTribe.get(army.homeTribeId) ?? 0;
+          perTribe.set(army.homeTribeId, idx + 1);
+          const ox = (idx % 3 - 1) * 0.55, oy = Math.floor(idx / 3) * 0.5;
+          const q = project(home.x + 0.5 + ox, home.y + 0.5 + oy, 0.04);
+          if (q.z < 0.05) continue;
+          ctx.font = army.kind === "standing" ? "15px sans-serif"
+            : "12px sans-serif";
+          ctx.textAlign = "center";
+          ctx.fillText(army.kind === "navy" ? "⚓"
+            : army.kind === "garrison" ? "🏰"
+            : army.kind === "militia" ? "🛡️" : "⚔️", q.x, q.y - 6);
+          if (v.zoom > 1.3 || army.kind === "standing") {
+            label(home.x + ox, home.y + oy,
+              `${army.name} ${army.size}人`,
+              "rgba(255,200,180,0.96)", false);
+          }
+        }
+        for (const war of s.stateWars ?? []) {
+          if (war.phase !== "war") continue;
+          const na = nationMap.get(war.a), nb = nationMap.get(war.b);
+          const ca = na ? tribeMap.get(na.capitalTribeId) : null;
+          const cb = nb ? tribeMap.get(nb.capitalTribeId) : null;
+          if (ca && cb) {
+            ctx.strokeStyle = "rgba(228,87,46,0.75)";
+            ctx.lineWidth = 2.2;
+            ctx.setLineDash([4, 5]);
+            ctx.lineDashOffset = -now / 60;
+            arc(ca.x + 0.5, ca.y + 0.5, cb.x + 0.5, cb.y + 0.5, 0.05);
+            ctx.setLineDash([]);
+          }
+          label(war.x, war.y,
+            `⚔ ${na?.name ?? "?"} × ${nb?.name ?? "?"}`,
+            "rgba(255,170,150,0.98)");
+        }
+      }
+      if (layerNow === "empire") {
+        for (const p of s.provinces ?? []) {
+          if (p.dissolvedYear != null) continue;
+          const cap = tribeMap.get(p.capitalTribeId);
+          if (!cap) continue;
+          const nation = nationMap.get(p.nationId);
+          label(cap.x, cap.y,
+            `${p.kind === "core" ? "👑 " : ""}${p.name}` +
+            `${p.governorName ? ` · ${p.governorName}` : ""}` +
+            `${nation?.isEmpire && p.kind === "core" ? "（帝国）" : ""}`,
+            p.kind === "overseas" ? "rgba(163,230,53,0.97)"
+              : "rgba(238,240,255,0.96)", p.kind === "core");
+        }
+      }
+      if (layerNow === "overseas") {
+        for (const o of s.overseas ?? []) {
+          if (!o.alive) continue;
+          const tribe = tribeMap.get(o.tribeId);
+          if (!tribe) continue;
+          const q = project(tribe.x + 0.5, tribe.y + 0.5, 0.045);
+          if (q.z < 0.05) continue;
+          ctx.font = "16px sans-serif";
+          ctx.textAlign = "center";
+          ctx.fillText(o.kind === "portCity" ? "🏙️"
+            : o.kind === "tradingPost" ? "🏪"
+            : o.kind === "autonomous" ? "🕊️" : "🌱", q.x, q.y - 8);
+          label(tribe.x, tribe.y,
+            `${o.name} · 认同${Math.round(o.identity)} 自治${Math.round(o.autonomy)}`,
+            "rgba(200,245,190,0.97)");
+        }
+      }
+      if (layerNow === "influence") {
+        for (const nation of nationMap.values()) {
+          const cap = tribeMap.get(nation.capitalTribeId);
+          if (!cap) continue;
+          label(cap.x, cap.y,
+            `${nation.isEmpire ? "👑" : ""}${nation.name} ` +
+            `国力${Math.round(nation.powerScore ?? 0)} ` +
+            `影响${Math.round(nation.influence ?? 0)}` +
+            `${nation.powerTags?.length
+              ? ` · ${nation.powerTags.join("/")}` : ""}`,
+            "rgba(255,232,180,0.97)");
+        }
+      }
+      if (layerNow === "globalecon") {
+        for (const company of s.companies ?? []) {
+          if (!company.alive) continue;
+          const home = tribeMap.get(company.homeTribeId);
+          if (!home) continue;
+          const q = project(home.x + 0.5, home.y + 0.5, 0.04);
+          if (q.z < 0.05) continue;
+          ctx.font = "13px sans-serif";
+          ctx.textAlign = "center";
+          ctx.fillText(company.kind === "bank" ? "🏦"
+            : company.kind === "company" ? "🏢" : "🤝", q.x, q.y - 10);
+          if (v.zoom > 1.45) {
+            label(home.x, home.y,
+              `${company.name} 资产${Math.round(company.assets)}`,
+              "rgba(255,232,180,0.95)", false);
+          }
+        }
+        for (const crisis of s.crises ?? []) {
+          if (crisis.endedYear != null) continue;
+          const nation = crisis.nationId != null ? nationMap.get(crisis.nationId) : null;
+          const cap = nation ? tribeMap.get(nation.capitalTribeId) : null;
+          if (cap) {
+            label(cap.x, cap.y, `📉 ${crisis.name}`,
+              "rgba(255,170,150,0.98)");
+          }
+        }
+      }
+      if (layerNow === "known" && knownCiv) {
+        ctx.fillStyle = "rgba(242,193,78,0.95)";
+        ctx.font = "bold 13px sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillText(
+          `${knownCiv.name}的已知世界 ${Math.round(
+            (knownCiv.knownCells ?? 0) / (W * H) * 100)}%` +
+          `（已接触${(knownCiv.contactCivs ?? []).length}个文明）`,
+          sizeRef.current.w / 2, 24);
       }
       for (const hazard of s.hazards ?? []) {
         const q = project(hazard.x + 0.5, hazard.y + 0.5, 0.03);
@@ -1467,6 +1771,15 @@ export function PlanetMap({ state, selectedCivId, tile, onSelect, focus,
           {layer === "wonders" && "奇观真实坐标与施工进度，建成后长久矗立"}
           {layer === "ruins" && "遗迹与考古进度，未探索者只露痕迹"}
           {layer === "history" && "拖动下方滑杆回顾历代势力范围"}
+          {layer === "empire" && "行省/封地/自治领/边疆/海外领地与地方长官，👑为京畿"}
+          {layer === "military" && "常备军/民兵/守备/海军真实驻地，红线为国家战争前线"}
+          {layer === "transport" && "道路由真实交通需求建成，虚线为商队实际陆路路径"}
+          {layer === "searoutes" && "船只沿真实海路航行，绿线为探险航线"}
+          {layer === "ports" && "⚓港口与船队，放大查看船名与船长"}
+          {layer === "known" && "选中文明（或最博学者）眼中的世界，未探索处一片黑暗"}
+          {layer === "overseas" && "海外贸易站/港口城市/移民聚落与当地认同自治"}
+          {layer === "influence" && "综合国力与影响力：霸权、地区强国与中心城市"}
+          {layer === "globalecon" && "商会/贸易公司/银行、港口枢纽与经济危机"}
         </p>
         {layer === "history" && (state.powerHistory ?? []).length > 0 && (
           <div className="w-44 rounded-xl bg-black/50 px-2 py-1.5">
@@ -1503,7 +1816,7 @@ function drawCity(
   now: number,
 ) {
   const { civ } = city;
-  const era = [0, 1, 3, 4, 5, 5][civ.eraIdx ?? 0] as number; // judged era -> building style
+  const era = [0, 1, 3, 4, 5, 5, 5, 5][civ.eraIdx ?? 0] as number; // judged era -> building style
   const scale = (city.capital ? 1.3 : 0.92) * (0.82 + Math.min(city.pop, 9000) / 9000 * 0.55);
   const u = unit * scale;
   const night = city.night;

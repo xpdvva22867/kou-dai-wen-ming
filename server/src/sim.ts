@@ -14,6 +14,48 @@ import {
 } from "./culture";
 import { tickAcademiaYear } from "./academia";
 import { tickHeritageYear } from "./heritage";
+import {
+  findPath, pathPosition, cellOf, isCoastalCell, landmasses,
+} from "./geography";
+import {
+  tickTransportYear, recordTraffic, roadQualityMap, roadVersion,
+  type RoadCell,
+} from "./transport";
+import {
+  tickEmpireYear, spawnSuccessors, updateWorldOrder,
+  type EmpireCtx, type EmpireForm, type GeoDiscovery, type Lifecycle,
+  type PowerEntry, type Province,
+} from "./empire";
+import {
+  tickMilitaryYear, type ArmyUnit, type StateWar,
+} from "./military";
+import {
+  tickMaritimeYear, tickMaritimeSeason, type Ship,
+} from "./maritime";
+import {
+  tickKnowledgeYear, tickExpeditionsYear, tickExpeditionsSeason,
+  tickOverseasYear, seedKnownWorld, learnFromPath,
+  type Expedition, type OverseasSettlement,
+} from "./exploration";
+import {
+  tickCommerceYear, pushLedger, collectTariff,
+  type Company, type EconCrisis, type LedgerEntry, type Loan,
+} from "./commerce";
+export {
+  FORM_LABELS, PROVINCE_KIND_LABELS, LIFECYCLE_LABELS,
+} from "./empire";
+export { ARMY_KIND_LABELS } from "./military";
+export { SHIP_KIND_LABELS } from "./maritime";
+export { OVERSEAS_KIND_LABELS } from "./exploration";
+export { COMPANY_KIND_LABELS } from "./commerce";
+export type {
+  Province, PowerEntry, GeoDiscovery, EmpireForm, Lifecycle,
+} from "./empire";
+export type { ArmyUnit, StateWar } from "./military";
+export type { Ship } from "./maritime";
+export type { Expedition, OverseasSettlement } from "./exploration";
+export type { Company, Loan, LedgerEntry, EconCrisis } from "./commerce";
+export type { RoadCell } from "./transport";
 export {
   RELIGION_KIND_LABELS, LANGUAGE_STATUS_LABELS, SCRIPT_LABELS, IDEA_LABELS,
   WORK_KIND_LABELS, WONDER_LABELS, WONDER_PHASE_LABELS,
@@ -36,8 +78,14 @@ export const H = 46;
 // knowledge stock that feeds the technology component.
 export const ERAS = [
   "原始时代", "新石器时代", "青铜时代", "铁器时代", "古典文明时代", "中世纪时代",
+  "文艺复兴时代", "大航海时代",
 ] as const;
-export const ERA_SCORE = [0, 32, 52, 68, 82, 91]; // composite score thresholds
+// Composite thresholds. Medieval stays 91: long-run diagnosis (multiple
+// seeds, 1000+ years) showed healthy worlds clear it once medieval tech,
+// literacy and institutions mature; the bottleneck was knowledge spread,
+// addressed by printing/education/shipping mechanisms, not by lowering
+// the bar. Renaissance/age-of-sail add real-condition gates on top.
+export const ERA_SCORE = [0, 32, 52, 68, 82, 91, 96, 99];
 export const ERA_TECH = ERA_SCORE;
 
 const INVENTIONS: Record<number, string[]> = {
@@ -47,6 +95,8 @@ const INVENTIONS: Record<number, string[]> = {
   3: ["铁器锻造", "水车", "拱桥", "排水渠", "油灯"],
   4: ["几何学", "图书馆", "剧场", "输水道", "天文台"],
   5: ["纸张", "印刷术", "水力磨坊", "航海图", "城市卫生"],
+  6: ["活字印刷", "透视法", "人体解剖图", "精密钟表", "复式账簿"],
+  7: ["远洋帆船", "星盘与六分仪", "全球海图", "洋流图", "航海日志"],
 };
 
 export type Biome = "deep" | "sea" | "beach" | "grass" | "forest" | "desert" | "hill" | "mountain" | "snow" | "swamp";
@@ -76,6 +126,12 @@ export interface Civ {
   // culture layer: dominant faith/tongue of the living tribes
   religionId?: number | null; languageId?: number | null;
   heritageDone?: boolean;
+  // empire/discovery layer: this civilization's own known world
+  // (base64 bitset over the 76x46 grid), landmasses it has confirmed,
+  // civilizations it has actually met, geographical knowledge score
+  knownMap?: string; knownCells?: number; knownLand?: number[];
+  contactCivs?: number[]; geoKnowledge?: number;
+  firstOceanYear?: number | null;
 }
 export interface Person {
   id: number; name: string; civId: number; age: number; role: string;
@@ -114,7 +170,8 @@ export type SkillKind = "gather" | "hunt" | "fish" | "build" | "craft" | "farm" 
 export type ActionKind =
   | "gather" | "hunt" | "fish" | "water" | "wood" | "stone" | "ore"
   | "build" | "craft" | "farm" | "herd" | "explore" | "teach" | "social"
-  | "learn" | "care" | "research" | "rest" | "wander" | "trade";
+  | "learn" | "care" | "research" | "rest" | "wander" | "trade"
+  | "serve" | "sail";
 
 export const RESOURCE_LABELS: Record<ResourceKind, string> = {
   food: "食物", water: "淡水", wood: "木材", stone: "石料", hide: "兽皮", ore: "矿石",
@@ -132,7 +189,7 @@ export const ACTION_LABELS: Record<ActionKind, string> = {
   stone: "采石", ore: "采矿", build: "建造", craft: "制作工具", farm: "耕作",
   herd: "放牧", explore: "探索", teach: "传授技艺", social: "社交",
   learn: "学习", care: "照料幼儿", research: "钻研", rest: "休养", wander: "迁徙寻找家园",
-  trade: "行商远行",
+  trade: "行商远行", serve: "军中服役", sail: "随船航行",
 };
 
 export interface TechDef {
@@ -170,7 +227,8 @@ export type JobKind = "hunter" | "gatherer" | "fisher" | "farmer" | "artisan"
   | "builder" | "healer" | "explorer" | "herder" | "elder" | "leader" | "child" | "none"
   | "merchant" | "official" | "scholar"
   | "teacher" | "physician" | "astronomer" | "mathematician" | "philosopher"
-  | "priest" | "artist" | "scribe";
+  | "priest" | "artist" | "scribe"
+  | "soldier" | "general" | "sailor";
 export const JOB_LABELS: Record<JobKind, string> = {
   hunter: "猎人", gatherer: "采集者", fisher: "渔夫", farmer: "农民",
   artisan: "工匠", builder: "建筑师", healer: "医者", explorer: "探索者",
@@ -179,6 +237,7 @@ export const JOB_LABELS: Record<JobKind, string> = {
   teacher: "教师", physician: "医师", astronomer: "天文学家",
   mathematician: "数学家", philosopher: "哲学家", priest: "祭司",
   artist: "艺术家", scribe: "书吏",
+  soldier: "军事人员", general: "将领", sailor: "水手",
 };
 export type BondKind = "kin" | "friend" | "love" | "rival" | "hate" | "trust";
 export const BOND_LABELS: Record<BondKind, string> = {
@@ -236,6 +295,9 @@ export interface Caravan {
   giveKind: ResourceKind; giveQty: number;
   getKind: ResourceKind; getQty: number; cargo: Partial<Store>;
   startedSeason: number;
+  // empire/transport layer: the real A* land path (never crosses sea),
+  // its terrain cost, and whether this leg rides a ship instead
+  path?: number[]; pathCost?: number; bySea?: boolean;
 }
 export interface TradeRoute { a: number; b: number; vol: number; trips: number; lastSeason: number }
 export interface Conflict {
@@ -282,6 +344,10 @@ export interface Resident {
   // keep a stable individual identity and are never merged away
   religionId?: number | null; literacy?: number; schooling?: number;
   notable?: boolean;
+  // empire layer: serving in an army / aboard a ship / on an expedition
+  // (labour withdrawn from civilian production; identity preserved)
+  armyId?: number | null; shipId?: number | null;
+  expeditionId?: number | null;
 }
 export interface Tribe {
   id: number; civId: number; name: string; x: number; y: number;
@@ -371,6 +437,21 @@ export interface WorldState {
   pendingArchive: ArchiveEntry[];
   branchId: string; // history branch (snapshot restore forks a new one)
   powerHistory: { year: number; rle: string }[]; // territory RLE per decade
+  // empire layer (v5; older saves migrate in place): provinces, armies,
+  // state wars, ships, expeditions, overseas settlements, companies,
+  // credit, the unified ledger, crises, roads, discovery timeline,
+  // nation-territory replay snapshots and the world-order ranking
+  empireVersion: number;
+  provinces: Province[]; armies: ArmyUnit[]; stateWars: StateWar[];
+  ships: Ship[]; expeditions: Expedition[];
+  overseas: OverseasSettlement[];
+  companies: Company[]; loans: Loan[]; ledger: LedgerEntry[];
+  crises: EconCrisis[];
+  roads: RoadCell[];
+  trafficCells: { cell: number; use: number }[];
+  geoTimeline: GeoDiscovery[];
+  nationHistory: { year: number; rle: string }[];
+  worldOrder: { year: number; entries: PowerEntry[] };
 }
 
 // ---------- RNG ----------
@@ -595,6 +676,11 @@ export function createWorld(name: string, seed: string, population: number, civC
     cultureVersion: 0, religions: [], languages: [], works: [], wonders: [],
     thoughtSchools: [], researchProjects: [], ideas: [],
     pendingArchive: [], branchId: "main", powerHistory: [],
+    empireVersion: 0, provinces: [], armies: [], stateWars: [],
+    ships: [], expeditions: [], overseas: [],
+    companies: [], loans: [], ledger: [], crises: [],
+    roads: [], trafficCells: [], geoTimeline: [],
+    nationHistory: [], worldOrder: { year: 0, entries: [] },
   };
   // hidden ruins of a lost precursor civilization
   for (let i = 0; i < 5; i++) {
@@ -789,8 +875,41 @@ function generateNodes(s: WorldState, r: Rng) {
   }
 }
 
+/** Season-scoped resident index: tribeMembers/residentById are called
+ *  constantly and a full scan over thousands of agents dominated the
+ *  profile on large worlds. The index rebuilds when the season or the
+ *  agent count changes; returned lists are re-filtered so deaths and
+ *  departures take effect immediately. */
+const residentIndexCache = new WeakMap<WorldState, {
+  season: number; count: number;
+  byTribe: Map<number, Resident[]>; byId: Map<number, Resident>;
+}>();
+function residentIndex(s: WorldState) {
+  const cached = residentIndexCache.get(s);
+  if (cached && cached.season === s.seasonCount &&
+      cached.count === s.residents.length) return cached;
+  const byTribe = new Map<number, Resident[]>();
+  const byId = new Map<number, Resident>();
+  for (const p of s.residents) {
+    byId.set(p.id, p);
+    if (p.tribeId != null) {
+      const list = byTribe.get(p.tribeId);
+      if (list) list.push(p); else byTribe.set(p.tribeId, [p]);
+    }
+  }
+  const entry = {
+    season: s.seasonCount, count: s.residents.length, byTribe, byId,
+  };
+  residentIndexCache.set(s, entry);
+  return entry;
+}
 function tribeMembers(s: WorldState, tribeId: number): Resident[] {
-  return s.residents.filter((p) => p.tribeId === tribeId);
+  const list = residentIndex(s).byTribe.get(tribeId);
+  if (!list) return [];
+  return list.filter((p) => p.tribeId === tribeId);
+}
+export function residentById(s: WorldState, id: number): Resident | undefined {
+  return residentIndex(s).byId.get(id);
 }
 export function tribePopOf(members: Resident[]): number {
   return members.reduce((a, p) => a + p.n, 0);
@@ -986,6 +1105,142 @@ function cultureCtx(): SimCtx {
   };
 }
 
+/** Callbacks the empire-layer modules use to reach core engine helpers. */
+let empireCtxCache: EmpireCtx | null = null;
+function empireCtx(): EmpireCtx {
+  if (empireCtxCache) return empireCtxCache;
+  empireCtxCache = {
+    addEvent, addChronicle,
+    members: tribeMembers, popOf: tribePopOf,
+    aliveTribes, tribeById, hasAdv, hasTech,
+    nationOf: stateOfTribe,
+    addDeed, addMem, log: residentLog,
+    advName: advTechName,
+    eraName: (idx) => ERAS[clamp(idx, 0, ERAS.length - 1)] as string,
+    deposit, killResident, relationBetween, exchangeKnowledge,
+    noteCultureContact, computeTerritory, aggregateCiv,
+    detachTribeFromState, dissolveState, stateRelBetween,
+    coastal: coastalTribe, surplusOf,
+    personName: (r) => personName(r as Rng),
+    cityName: (r) => `${personName(r as Rng)}${(r as Rng).pick(CITY_SUFFIX)}`,
+    createTribeAt: (s, r, civ, x, y, opts) =>
+      createTribe(s, r as Rng, civ, x, y, opts),
+    electLeader: (s, r, tribe, members, announce) =>
+      electLeader(s, r as Rng, tribe, members, announce),
+    foundNation: (s, r, tribes, opts) => {
+      const free = tribes.filter((t) => t.alive && t.stateId == null);
+      if (!free.length) return null;
+      const nation = foundState(s, r as Rng, free, readinessOf(s, free));
+      if (opts?.successorOf != null) nation.successorOf = opts.successorOf;
+      if (opts?.name) nation.name = opts.name;
+      return nation;
+    },
+    foundCivFromTribe: (s, r, tribe, parent, name) => {
+      const pop = tribePopOf(tribeMembers(s, tribe.id));
+      const civ = makeCiv(s, r as Rng, Math.round(pop),
+        { x: tribe.x, y: tribe.y }, parent);
+      if (name) civ.name = name;
+      civ.cities = [{
+        id: s.nextId++, name: tribe.cityName, x: tribe.x, y: tribe.y,
+        pop: Math.round(pop), foundedYear: s.year, capital: true,
+      }];
+      civ.eraIdx = parent.eraIdx ?? 0;
+      civ.eraScore = parent.eraScore ?? 0;
+      civ.eraParts = { ...(parent.eraParts ??
+        { tech: 0, prod: 0, pop: 0, econ: 0, culture: 0, inst: 0 }) };
+      civ.religion = parent.religion;
+      civ.language = parent.language;
+      civ.religionId = parent.religionId ?? null;
+      civ.languageId = parent.languageId ?? null;
+      tribe.civId = civ.id;
+      for (const p of tribeMembers(s, tribe.id)) p.civId = civ.id;
+      s.relations[relKey(parent.id, civ.id)] = -18;
+      aggregateCiv(s, civ);
+      aggregateCiv(s, parent);
+      return civ;
+    },
+    promoteFigure: (s, p, roleType, title, stateName) => {
+      if (!Array.isArray(s.figures)) s.figures = [];
+      const existing = s.figures.find((f) => f.id === p.id);
+      if (existing) {
+        existing.roleType = roleType;
+        existing.title = title;
+        existing.deeds = [...new Set([...existing.deeds, ...(p.deeds ?? [])])];
+        existing.fame = Math.max(existing.fame, p.fame ?? 0);
+        if (stateName) existing.stateName = stateName;
+        return;
+      }
+      s.figures.push({
+        id: p.id, name: p.name, house: p.house,
+        tribeName: tribeById(s, p.tribeId ?? -1)?.name ?? "",
+        civId: p.civId, bornYear: p.bornYear, diedYear: null,
+        title, job: p.job, deeds: [...(p.deeds ?? [])],
+        fame: p.fame ?? 0, roleType,
+        evaluation: clamp(40 + (p.fame ?? 0) * 0.5, 5, 97),
+        evalNote: "同时代人的评价", stateName,
+        achievements: [...(p.deeds ?? [])],
+      });
+    },
+    ledger: (s, kind, from, to, detail, value) =>
+      pushLedger(s, kind, from, to, detail, value),
+    roadQuality: roadQualityMap,
+    roadVersion,
+  };
+  return empireCtxCache;
+}
+
+/** Migrate an old save into the empire layer in place: empty entity
+ *  lists, known-world seeded from where each civ's people actually live
+ *  and trade, nation fields defaulted. World/people/history preserved. */
+export function ensureEmpireLayer(s: WorldState, r?: Rng): boolean {
+  let changed = false;
+  const init = <K extends keyof WorldState>(key: K, value: WorldState[K]) => {
+    if (!Array.isArray(s[key]) && typeof value === "object" &&
+        value !== null && !Array.isArray(value)) {
+      s[key] = value; changed = true;
+    } else if (Array.isArray(value) && !Array.isArray(s[key])) {
+      s[key] = value; changed = true;
+    }
+  };
+  init("provinces", []); init("armies", []); init("stateWars", []);
+  init("ships", []); init("expeditions", []); init("overseas", []);
+  init("companies", []); init("loans", []); init("ledger", []);
+  init("crises", []); init("roads", []); init("trafficCells", []);
+  init("geoTimeline", []); init("nationHistory", []);
+  if (!s.worldOrder || !Array.isArray(s.worldOrder.entries)) {
+    s.worldOrder = { year: 0, entries: [] }; changed = true;
+  }
+  const ctx = empireCtx();
+  for (const civ of s.civs) {
+    if (!civ.knownMap) {
+      seedKnownWorld(s, ctx, civ);
+      changed = true;
+    }
+    if (!Array.isArray(civ.contactCivs)) civ.contactCivs = [];
+    if (!Array.isArray(civ.knownLand)) civ.knownLand = [];
+  }
+  for (const nation of s.states ?? []) {
+    if (nation.isEmpire === undefined) {
+      nation.isEmpire = false; nation.empireSince = null;
+      nation.empireScore = 0; nation.empireStreak = 0;
+      nation.lifecycle = "growing"; nation.powerScore = 0;
+      nation.peakPower = 0; nation.influence = 0; nation.powerTags = [];
+      nation.adminCost = 0; nation.militarySpend = 0;
+      nation.debt = 0; nation.exchangeRate = 0;
+      nation.creditRating = 55; nation.tradeBalance = 0;
+      nation.successorOf = null;
+      changed = true;
+    }
+  }
+  if ((s.empireVersion ?? 0) < 1) {
+    s.empireVersion = 1;
+    changed = true;
+    if (r) updateWorldOrder(s, ctx);
+  }
+  void r;
+  return changed;
+}
+
 export function ensureResidentLayer(s: WorldState, r?: Rng): boolean {
   ensureAutoFields(s);
   if (Array.isArray(s.residents) && s.residents.length > 0 && Array.isArray(s.tribes)) {
@@ -993,7 +1248,9 @@ export function ensureResidentLayer(s: WorldState, r?: Rng): boolean {
     const worldChanged = ensureWorldLayer(s, r);
     const stateChanged = ensureStateLayer(s, r);
     const cultureChanged = ensureCultureLayer(s, cultureCtx(), r);
-    return stateChanged || cultureChanged || worldChanged || changed;
+    const empireChanged = ensureEmpireLayer(s, r);
+    return stateChanged || cultureChanged || worldChanged || changed ||
+      empireChanged;
   }
   const rng = r ?? new Rng(s.rng);
   s.residents = []; s.tribes = []; s.nodes = []; s.deadResidents = s.deadResidents ?? [];
@@ -1037,6 +1294,7 @@ export function ensureResidentLayer(s: WorldState, r?: Rng): boolean {
   ensureWorldLayer(s, rng);
   ensureStateLayer(s, rng);
   ensureCultureLayer(s, cultureCtx(), rng);
+  ensureEmpireLayer(s, rng);
   if (!r) s.rng = rng.s;
   return true;
 }
@@ -1218,7 +1476,7 @@ const ACTION_SKILL: Record<ActionKind, SkillKind> = {
   stone: "craft", ore: "craft", build: "build", craft: "craft", farm: "farm",
   herd: "hunt", explore: "explore", teach: "social", social: "social",
   learn: "social", care: "social", research: "craft", rest: "social", wander: "explore",
-  trade: "social",
+  trade: "social", serve: "hunt", sail: "explore",
 };
 const ACTION_NODE: Partial<Record<ActionKind, NodeKind>> = {
   gather: "food", hunt: "game", fish: "fish", water: "water",
@@ -1553,6 +1811,13 @@ function tickTribeSeason(s: WorldState, r: Rng, tribe: Tribe) {
     if (members.some((p) => p.id === caravan.merchantId)) {
       assignment.set(caravan.merchantId, "trade");
     }
+  }
+  // soldiers, sailors and expedition members are withdrawn from
+  // civilian labour: their quota slot is spent, production really falls
+  for (const p of members) {
+    if (p.armyId) assignment.set(p.id, "serve");
+    else if (p.shipId) assignment.set(p.id, "sail");
+    else if (p.expeditionId) assignment.set(p.id, "explore");
   }
   tribe.labor = {};
   for (const kind of assignment.values()) tribe.labor[kind] = (tribe.labor[kind] ?? 0) + 1;
@@ -2278,6 +2543,8 @@ const JOB_ACTIONS: Record<JobKind, ActionKind[]> = {
   astronomer: ["research", "explore"], mathematician: ["research", "teach"],
   philosopher: ["research", "social"], priest: ["social", "teach"],
   artist: ["craft", "social"], scribe: ["teach", "research"],
+  soldier: ["serve", "hunt"], general: ["serve", "social"],
+  sailor: ["sail", "fish"],
 };
 const JOB_SKILL: Record<JobKind, SkillKind> = {
   hunter: "hunt", gatherer: "gather", fisher: "fish", farmer: "farm",
@@ -2287,6 +2554,7 @@ const JOB_SKILL: Record<JobKind, SkillKind> = {
   teacher: "social", physician: "social", astronomer: "explore",
   mathematician: "craft", philosopher: "social", priest: "social",
   artist: "craft", scribe: "social",
+  soldier: "hunt", general: "social", sailor: "explore",
 };
 const PERS_KEYS: PersKey[] = ["brave", "diligent", "greedy", "wise", "loyal", "curious", "ambitious"];
 const MAX_BONDS = 10;
@@ -2484,6 +2752,10 @@ function assignJobs(s: WorldState, r: Rng, tribe: Tribe, members: Resident[],
       Object.values(tribe.religionShares ?? {}).some((v) => v > 0.4)) available.push("priest");
   if (pop > 240 && (tribe.culture?.cohesion ?? 50) > 46) available.push("artist");
   if (hasAdv(tribe, "writing")) available.push("scribe");
+  if (tribe.stateId != null && pop > 300) available.push("soldier");
+  if ((tribe.urban?.buildings.port ?? 0) > 0 || hasAdv(tribe, "sailing")) {
+    available.push("sailor");
+  }
   const needBonus = (job: JobKind): number => {
     const foodNeed = clamp(1 - needs.foodRatio, 0, 1) * 34;
     switch (job) {
@@ -2547,9 +2819,10 @@ function assignJobs(s: WorldState, r: Rng, tribe: Tribe, members: Resident[],
     priest: 0.014 + (tribe.urban?.buildings.temple ?? 0) * 0.022,
     artist: 0.012 + (tribe.urban?.tier ?? 0) * 0.006,
     scribe: 0.012 + (tribe.edu?.literacy ?? 0) / 2400,
+    soldier: 0.028, sailor: 0.024,
   };
   const workers = members.filter((p) => p.age >= 13 && p.id !== tribe.leaderId &&
-    p.job !== "official" &&
+    p.job !== "official" && !p.armyId && !p.shipId && !p.expeditionId &&
     !((tribe.elders ?? []).includes(p.id) && p.age >= 48) &&
     !(p.age >= 62 && (p.pers?.wise ?? 0) > 58));
   const shareTotal = available.reduce((a, j) => a + (shares[j] ?? 0.05), 0) || 1;
@@ -3381,11 +3654,26 @@ function tickYearBody(s: WorldState, r: Rng) {
   s.climate = Math.max(-1, Math.min(1, s.climate + r.range(-0.02, 0.02)));
   const alive = s.civs.filter((c) => c.alive);
 
-  tickStateYear(s, r); // states, economy, law, diplomacy, era judgement
+  tickStateYear(s, r); // states, economy, law, diplomacy
   tickCultureYear(s, r, cultureCtx()); // religions, languages, ideologies
   tickAcademiaYear(s, r, cultureCtx()); // education, research, works
   tickHeritageYear(s, r, cultureCtx()); // wonders, ruins, archaeology
-  if (s.year % 10 === 0) recordPowerHistory(s);
+  // empire layer: administration, military, maritime, discovery,
+  // commerce, transport — then era judgement reads the whole picture
+  const ectx = empireCtx();
+  tickTransportYear(s, r, ectx);
+  tickEmpireYear(s, r, ectx);
+  tickMilitaryYear(s, r, ectx);
+  tickMaritimeYear(s, r, ectx);
+  tickKnowledgeYear(s, r, ectx);
+  tickExpeditionsYear(s, r, ectx);
+  tickOverseasYear(s, r, ectx);
+  tickCommerceYear(s, r, ectx);
+  judgeEras(s, r);
+  if (s.year % 10 === 0) {
+    recordPowerHistory(s);
+    recordNationHistory(s);
+  }
   for (const civ of alive) {
     // population / food / wealth / stability / military are aggregates of the
     // resident layer (computed each season); nothing grows here by itself.
@@ -4144,10 +4432,17 @@ function dispatchCaravans(s: WorldState, r: Rng) {
     const popA = pops.get(a.id) ?? 0;
     if (popA < 70) continue;
     let best: { b: Tribe; give: ResourceKind; get: ResourceKind; gain: number } | null = null;
+    const landIds = landmasses(s.biomes).ids;
+    const homeLand = landIds[cellOf(a.x, a.y)] ?? -1;
     for (const b of tribes) {
       if (b.id === a.id) continue;
       const dist = distW(a.x, a.y, b.x, b.y);
       if (dist > 25 + (a.urban?.buildings.port ?? 0) * 5 + (hasAdv(a, "sailing") ? 7 : 0)) continue;
+      // geography is real: across the sea only with sailing + two coasts
+      const otherLand = landIds[cellOf(b.x, b.y)] ?? -2;
+      if (otherLand !== homeLand &&
+          !(hasAdv(a, "sailing") && isCoastalCell(s.biomes, a.x, a.y) &&
+            isCoastalCell(s.biomes, b.x, b.y))) continue;
       const rel = relationBetween(s, a.id, b.id);
       if (rel.score < -28 && !rel.allied) continue; // no trade with enemies
       if (s.conflicts.some((c) => c.phase === "war" &&
@@ -4188,18 +4483,35 @@ function dispatchCaravans(s: WorldState, r: Rng) {
     const getPrice = (a.prices[best.get] + b.prices[best.get]) / 2;
     const getQty = Math.round(clamp(value / Math.max(getPrice, 0.05) * (1 - dist * 0.008),
       8, Math.max(8, surplusOf(b, popB, best.get) * 0.7)));
+    // the real route: A* over terrain (roads discount, winter slows);
+    // land caravans never cross sea, chartered boats never cross land
+    const seasonMul = s.season === 3 ? 1.24 : s.season === 1 ? 0.95 : 1;
+    let route = findPath(s.biomes, a, b, "land", {
+      roadQ: roadQualityMap(s), roadVersion: roadVersion(s), seasonMul,
+    });
+    let bySea = false;
+    if (!route && hasAdv(a, "sailing") &&
+        isCoastalCell(s.biomes, a.x, a.y) &&
+        isCoastalCell(s.biomes, b.x, b.y)) {
+      route = findPath(s.biomes, a, b, "sea", { deepPenalty: 1.5 });
+      bySea = !!route;
+    }
+    if (!route) continue; // no legal route: no caravan, however good the prices
     const merchant = pickMerchant(s, r, a);
     if (!merchant) continue;
     merchant.job = "merchant";
     a.store[best.give] -= giveQty; // cargo leaves the store; it rides with the caravan
+    const speed = bySea ? 8.5
+      : 6.5 + (hasAdv(a, "wheel") ? 2.2 : 0) +
+        (a.urban?.buildings.road ?? 0) * 0.8;
     const caravan: Caravan = {
       id: s.nextId++, fromTribe: a.id, toTribe: b.id,
       merchantId: merchant.id, merchantName: merchant.name,
       x: a.x, y: a.y, phase: "out", progress: 0,
-      seasons: Math.max(1, Math.ceil(dist / (6.5 + (hasAdv(a, "wheel") ? 2.2 : 0) +
-        (a.urban?.buildings.road ?? 0) * 0.8 + (a.urban?.buildings.port ?? 0) * 1.1))),
+      seasons: Math.max(1, Math.ceil(route.cost / speed)),
       giveKind: best.give, giveQty, getKind: best.get, getQty,
       cargo: { [best.give]: giveQty }, startedSeason: s.seasonCount,
+      path: route.cells, pathCost: r1(route.cost), bySea,
     };
     s.caravans.push(caravan);
     const rel = relationBetween(s, a.id, b.id);
@@ -4221,11 +4533,18 @@ function moveCaravans(s: WorldState, r: Rng) {
     if (!from || !to || !from.alive || !to.alive) { done.push(caravan.id); continue; }
     caravan.progress += 1 / caravan.seasons;
     const t = clamp(caravan.phase === "out" ? caravan.progress : 1 - caravan.progress, 0, 1);
-    // shortest way around the sphere
-    let dx = to.x - from.x;
-    if (dx > W / 2) dx -= W; else if (dx < -W / 2) dx += W;
-    caravan.x = r1(((from.x + dx * t) % W + W) % W);
-    caravan.y = r1(from.y + (to.y - from.y) * t);
+    if (caravan.path?.length) {
+      // follow the real terrain path the route was planned on
+      const pos = pathPosition(caravan.path, t);
+      caravan.x = r1(pos.x);
+      caravan.y = r1(pos.y);
+    } else {
+      // legacy caravan from an old save: shortest way around the sphere
+      let dx = to.x - from.x;
+      if (dx > W / 2) dx -= W; else if (dx < -W / 2) dx += W;
+      caravan.x = r1(((from.x + dx * t) % W + W) % W);
+      caravan.y = r1(from.y + (to.y - from.y) * t);
+    }
     const merchant = s.residents.find((p) => p.id === caravan.merchantId);
     if (merchant) {
       merchant.x = caravan.x; merchant.y = caravan.y;
@@ -4260,6 +4579,27 @@ function moveCaravans(s: WorldState, r: Rng) {
       to.market = clamp((to.market ?? 4) + 3.6, 0, 100);
       exchangeKnowledge(s, r, from, to, 1);
       noteCultureContact(s, from, to, 2.2);
+      // cross-border trade pays real tariffs into the importer's treasury
+      const destNation = stateOfTribe(s, to);
+      const homeNation = stateOfTribe(s, from);
+      const tradeValue = delivered *
+        ((from.prices[caravan.giveKind] + to.prices[caravan.giveKind]) / 2);
+      if (destNation && destNation.id !== homeNation?.id) {
+        collectTariff(s, empireCtx(), destNation,
+          `${from.name}商队`, tradeValue,
+          `${Math.round(delivered)}份${RESOURCE_LABELS[caravan.giveKind]}`);
+      }
+      if (homeNation) {
+        homeNation.tradeBalance = r1((homeNation.tradeBalance ?? 0) +
+          tradeValue);
+      }
+      pushLedger(s, "贸易", from.cityName, to.cityName,
+        `商队${caravan.bySea ? "海运" : "陆运"}${Math.round(delivered)}份${RESOURCE_LABELS[caravan.giveKind]}，换回${load}份${RESOURCE_LABELS[caravan.getKind]}`,
+        tradeValue);
+      if (caravan.path?.length) {
+        recordTraffic(s, caravan.path, caravan.bySea ? 0.2 : 1);
+        learnFromPath(s, empireCtx(), from.civId, caravan.path, 1.9);
+      }
       if (merchant) {
         merchant.goods = r1((merchant.goods ?? 0) + delivered * 0.012);
         addMem(merchant, `${s.year}年在${to.cityName}完成一笔交换，见识了${to.culture?.totem ?? ""}图腾的族人`);
@@ -4507,6 +4847,9 @@ function tickConflicts(s: WorldState, r: Rng) {
     const a = tribes[i] as Tribe, b = tribes[j] as Tribe;
     if (a.civId === b.civId) continue;
     if (a.stateId != null && a.stateId === b.stateId) continue; // one state, one peace
+    // tribes of two different states: the state-war system (military.ts)
+    // owns that conflict; tribal raids here would double-settle losses
+    if (a.stateId != null && b.stateId != null) continue;
     if (statesAllied(s, a.stateId, b.stateId)) continue; // treaty alliance holds
     const dist = distW(a.x, a.y, b.x, b.y);
     if (dist > 24) continue;
@@ -5100,6 +5443,8 @@ function tickWorldSeason(s: WorldState, r: Rng) {
   dispatchCaravans(s, r);
   moveCaravans(s, r);
   tickConflicts(s, r);
+  tickMaritimeSeason(s, r, empireCtx()); // ships sail real sea paths
+  tickExpeditionsSeason(s, r, empireCtx());
   tickCulture(s, r);
   tickStateSeason(s, r); // cities, construction, succession, relief
   for (const tribe of aliveTribes(s)) {
@@ -5136,6 +5481,34 @@ function recordPowerHistory(s: WorldState) {
     {});
 }
 
+/** Nation-territory replay snapshot: territory owners mapped to nation
+ *  ids, run-length encoded once a decade (bounded, overflow archived). */
+function recordNationHistory(s: WorldState) {
+  if (!Array.isArray(s.nationHistory)) s.nationHistory = [];
+  const map = s.territoryMap ?? [];
+  if (!map.length) return;
+  if (s.nationHistory.some((h) => h.year === s.year)) return;
+  const nationOfTribe = new Map<number, number>();
+  for (const n of (s.states ?? []).filter((x) => x.alive)) {
+    for (const tid of n.tribeIds) nationOfTribe.set(tid, n.id);
+  }
+  const runs: string[] = [];
+  let cur = nationOfTribe.get(map[0] ?? 0) ?? 0, count = 0;
+  for (const v of map) {
+    const nv = nationOfTribe.get(v) ?? 0;
+    if (nv === cur) count++;
+    else { runs.push(`${cur}:${count}`); cur = nv; count = 1; }
+  }
+  runs.push(`${cur}:${count}`);
+  s.nationHistory.push({ year: s.year, rle: runs.join(",") });
+  if (s.nationHistory.length > 140) {
+    for (const old of s.nationHistory.splice(0, s.nationHistory.length - 140)) {
+      pushArchive(s, "历史", `${old.year}年国家疆域`,
+        `${old.year}年的国家疆域快照转入永久档案。`, { payload: old.rle });
+    }
+  }
+}
+
 export function briefingFrom(s: WorldState, fromYear: number, label: string): string {
   const evs = s.events.filter((e) => e.year > fromYear);
   const highlights = evs.slice(-6).map((e) => `· ${e.year}年 ${e.title}`).join("\n");
@@ -5159,7 +5532,17 @@ export function briefingFrom(s: WorldState, fromYear: number, label: string): st
   const stateLine = nations.length
     ? `现存国家${nations.length}个：${nations.map((n) => `${n.name}（${POLITY_LABELS[n.polity]}）`).join("、")}。`
     : "尚无国家诞生，部落仍在积累建国的条件。";
-  return `${label}：世界从${fromYear}年演化到${s.year}年，全球人口${totalPop(s).toLocaleString()}，存活文明${alive.length}个、部落${tribes.length}个，最先进的部落已掌握${techsKnown}/12项原始科技${leader ? `，最强盛的是${leader.name}（${ERAS[leader.eraIdx ?? 0]}，${Math.round(leader.pop).toLocaleString()}人）` : ""}。${stateLine}${society}${worldLine}\n${highlights || "· 这段时间风平浪静"}`;
+  const empires = nations.filter((n) => n.isEmpire);
+  const ships = (s.ships ?? []).filter((sh) => sh.phase !== "wrecked");
+  const overseas = (s.overseas ?? []).filter((o) => o.alive);
+  const knownBest = alive.length
+    ? Math.max(...alive.map((c) => (c.knownCells ?? 0) / (W * H) * 100)) : 0;
+  const hegemon = [...nations].sort((a, b) =>
+    (b.powerScore ?? 0) - (a.powerScore ?? 0))[0];
+  const empireLine = nations.length
+    ? `${empires.length ? `帝国${empires.length}个（${empires.map((n) => n.name).join("、")}）` : "尚无帝国"}${hegemon && (hegemon.powerScore ?? 0) > 0 ? `，国力最强的是${hegemon.name}` : ""}${ships.length ? `，在役船只${ships.length}艘` : ""}${overseas.length ? `，海外聚落${overseas.length}处` : ""}${knownBest > 12 ? `，最博学的文明已认知世界${Math.round(knownBest)}%` : ""}。`
+    : "";
+  return `${label}：世界从${fromYear}年演化到${s.year}年，全球人口${totalPop(s).toLocaleString()}，存活文明${alive.length}个、部落${tribes.length}个，最先进的部落已掌握${techsKnown}/12项原始科技${leader ? `，最强盛的是${leader.name}（${ERAS[leader.eraIdx ?? 0]}，${Math.round(leader.pop).toLocaleString()}人）` : ""}。${stateLine}${empireLine}${society}${worldLine}\n${highlights || "· 这段时间风平浪静"}`;
 }
 
 // ---------- state formation / city / economy / law / era layer ----------
@@ -5212,37 +5595,69 @@ export const ADV_TECH_DEFS: AdvTechDef[] = [
   { id: "cropRotation", name: "农业轮作", domain: "farm", threshold: 6200, prereq: ["irrigation", "astronomy"], weight: 7, desc: "休耕与豆科轮作恢复地力，粮食产量显著提升。" },
   { id: "finance", name: "金融与信用", domain: "social", threshold: 8200, prereq: ["coinage", "math"], weight: 8, desc: "票据、借贷与合伙让资本跨越距离，财政与商贸扩张。" },
   { id: "archEng", name: "建筑工程", domain: "build", threshold: 8400, prereq: ["geometry", "masonry"], weight: 8, desc: "拱券、穹顶与施工组织让大型建筑与奇观成为可能。" },
+  // ---- renaissance & age of sail (practice/research driven, no calendar) ----
+  { id: "precisionMech", name: "精密机械", domain: "craft", threshold: 11800, prereq: ["mechEng", "metallurgy"], weight: 8, desc: "齿轮、发条与精密传动让钟表与仪器走进作坊，机械精度跃升。" },
+  { id: "advPrinting", name: "高级印刷术", domain: "craft", threshold: 11200, prereq: ["printing", "paper"], weight: 9, desc: "活字与油墨改良让书籍廉价普及，思想传播的速度超过了马蹄。" },
+  { id: "advMath", name: "高等数学", domain: "craft", threshold: 12400, prereq: ["math", "geometry"], weight: 8, desc: "代数、三角与无穷级数的雏形支撑航海、天文与工程计算。" },
+  { id: "optics", name: "光学", domain: "craft", threshold: 10800, prereq: ["geometry", "astronomy"], weight: 7, desc: "透镜与折射规律被摸清，望远镜与显微镜的门被推开。" },
+  { id: "compass", name: "指南针", domain: "explore", threshold: 8600, prereq: ["cartography", "metallurgy"], weight: 8, desc: "磁针在阴云与黑夜里也指向南方，远洋航行不再看天吃饭。" },
+  { id: "oceanSail", name: "远洋帆船", domain: "build", threshold: 12600, prereq: ["shipbuilding", "compass"], weight: 9, desc: "多桅横帆与坚固船体能跨越深海，载货与载人规模再上台阶。" },
+  { id: "navInstruments", name: "精密航海仪器", domain: "explore", threshold: 11800, prereq: ["compass", "advMath"], weight: 8, desc: "星盘、象限仪与测速绳让船长算得出纬度与航程。" },
+  { id: "globalCartography", name: "全球制图", domain: "explore", threshold: 13200, prereq: ["cartography", "advMath"], weight: 9, desc: "投影法把球面摊成海图，整颗星球第一次能被画在一张纸上。" },
+  { id: "advMetallurgy", name: "高级冶金", domain: "craft", threshold: 12000, prereq: ["metallurgy", "mechEng"], weight: 8, desc: "坩埚钢与水力锻锤让优质钢铁量产，工具、武器与船件全面升级。" },
+  { id: "doubleEntry", name: "复式记账", domain: "social", threshold: 9800, prereq: ["finance", "math"], weight: 7, desc: "借贷双记让商行与国家的账目第一次真正算得清、查得明。" },
+  { id: "bankingCredit", name: "银行与信用制度", domain: "social", threshold: 11600, prereq: ["finance", "doubleEntry"], weight: 8, desc: "汇票、信用证与存款让资本跨越海洋流动，国家也能举债度日。" },
+  { id: "oceanGeography", name: "海洋地理学", domain: "explore", threshold: 11000, prereq: ["cartography", "astronomy"], weight: 7, desc: "洋流、季风与海底地形被系统记录，航线选择从运气变成学问。" },
+  { id: "experimentalScience", name: "实验科学", domain: "craft", threshold: 13800, prereq: ["philosophy", "optics", "advMath"], weight: 9, desc: "假设—实验—验证成为共识，知识增长从积累变成加速。" },
+  { id: "modernMedicine", name: "近代医学", domain: "social", threshold: 12200, prereq: ["medicalTheory", "optics"], weight: 8, desc: "解剖与显微观察推翻旧说，外科与公共卫生真正挽回生命。" },
+  { id: "advArchEng", name: "高级建筑工程", domain: "build", threshold: 12400, prereq: ["archEng", "geometry"], weight: 8, desc: "结构计算与施工组织让穹顶、桥梁与港口工程突破旧极限。" },
 ];
 export const MEDIEVAL_TECH_IDS = [
   "paper", "math", "geometry", "printing", "mechEng", "watermill",
   "windmill", "metallurgy", "shipbuilding", "cartography", "sanitation",
   "medicalTheory", "cropRotation", "finance", "archEng",
 ];
+export const RENAISSANCE_TECH_IDS = [
+  "precisionMech", "advPrinting", "advMath", "optics", "compass",
+  "oceanSail", "navInstruments", "globalCartography", "advMetallurgy",
+  "doubleEntry", "bankingCredit", "oceanGeography",
+  "experimentalScience", "modernMedicine", "advArchEng",
+];
 export const advTechName = (id: string) =>
   ADV_TECH_DEFS.find((t) => t.id === id)?.name ?? techName(id);
 
 const ACTION_ADV_TECH: Partial<Record<ActionKind, string[]>> = {
   craft: ["bronze", "iron", "coinage", "paper", "printing", "mechEng",
-    "metallurgy", "shipbuilding"],
-  ore: ["bronze", "iron", "metallurgy"],
-  stone: ["masonry", "archEng"],
+    "metallurgy", "shipbuilding", "precisionMech", "advPrinting",
+    "optics", "advMetallurgy", "compass"],
+  ore: ["bronze", "iron", "metallurgy", "advMetallurgy"],
+  stone: ["masonry", "archEng", "advArchEng"],
   build: ["masonry", "wheel", "geometry", "watermill", "windmill",
-    "sanitation", "archEng", "shipbuilding"],
+    "sanitation", "archEng", "shipbuilding", "oceanSail", "advArchEng"],
   farm: ["irrigation", "astronomy", "cropRotation", "watermill", "windmill"],
   teach: ["writing", "philosophy", "lawcode", "paper", "math", "printing",
-    "finance"],
-  social: ["writing", "lawcode", "philosophy", "finance"],
+    "finance", "advMath", "doubleEntry", "advPrinting"],
+  social: ["writing", "lawcode", "philosophy", "finance", "doubleEntry",
+    "bankingCredit"],
   research: ["bronze", "iron", "writing", "astronomy", "philosophy",
     "medicine", "paper", "math", "geometry", "printing", "mechEng",
-    "medicalTheory", "finance", "archEng", "cartography"],
-  explore: ["sailing", "astronomy", "cartography", "shipbuilding"],
-  care: ["medicine", "medicalTheory", "sanitation"],
+    "medicalTheory", "finance", "archEng", "cartography",
+    "precisionMech", "advMath", "optics", "experimentalScience",
+    "modernMedicine", "globalCartography", "oceanGeography",
+    "navInstruments", "bankingCredit"],
+  explore: ["sailing", "astronomy", "cartography", "shipbuilding",
+    "compass", "oceanGeography", "globalCartography", "navInstruments"],
+  care: ["medicine", "medicalTheory", "sanitation", "modernMedicine"],
   fish: ["sailing", "shipbuilding"],
   trade: ["coinage", "wheel", "sailing", "finance", "cartography",
-    "shipbuilding"],
-  wood: ["wheel", "sailing", "paper", "shipbuilding", "windmill"],
+    "shipbuilding", "doubleEntry", "bankingCredit", "compass"],
+  wood: ["wheel", "sailing", "paper", "shipbuilding", "windmill",
+    "oceanSail"],
   gather: ["medicine"], herd: ["wheel"],
   water: ["watermill", "sanitation"],
+  serve: ["metallurgy", "advMetallurgy"],
+  sail: ["sailing", "cartography", "compass", "oceanSail",
+    "navInstruments", "oceanGeography", "globalCartography"],
 };
 
 export function hasAdv(tribe: Tribe, id: string, min = 22): boolean {
@@ -5253,15 +5668,22 @@ function advPrereqMet(tribe: Tribe, def: AdvTechDef): boolean {
     ADV_TECH_DEFS.some((d) => d.id === pre) ? hasAdv(tribe, pre, 18) : hasTech(tribe, pre, 18));
 }
 function advMasteryScore(tribe: Tribe): number {
-  // core twelve carry the classical judgement; medieval techs add on top
-  // instead of diluting the average (no era regression from the new tree)
-  const core = ADV_TECH_DEFS.filter((d) => !MEDIEVAL_TECH_IDS.includes(d.id));
-  const med = ADV_TECH_DEFS.filter((d) => MEDIEVAL_TECH_IDS.includes(d.id));
-  const coreAvg = core.reduce((a, d) => a + (tribe.advTechs?.[d.id]?.m ?? 0), 0) /
-    Math.max(core.length, 1);
-  const medAvg = med.reduce((a, d) => a + (tribe.advTechs?.[d.id]?.m ?? 0), 0) /
-    Math.max(med.length, 1);
-  return clamp(coreAvg * 0.82 + medAvg * 0.42, 0, 100);
+  // each tech tier adds on top of the previous instead of diluting the
+  // average, so extending the tree never regresses an era judgement
+  const tierAvg = (ids: string[] | null) => {
+    const defs = ADV_TECH_DEFS.filter((d) => ids
+      ? ids.includes(d.id)
+      : !MEDIEVAL_TECH_IDS.includes(d.id) &&
+        !RENAISSANCE_TECH_IDS.includes(d.id));
+    return defs.reduce((a, d) => a + (tribe.advTechs?.[d.id]?.m ?? 0), 0) /
+      Math.max(defs.length, 1);
+  };
+  return clamp(
+    tierAvg(null) * 0.72 + tierAvg(MEDIEVAL_TECH_IDS) * 0.4 +
+    tierAvg(RENAISSANCE_TECH_IDS) * 0.34, 0, 100);
+}
+export function renaissanceTechCount(tribe: Tribe): number {
+  return RENAISSANCE_TECH_IDS.filter((id) => hasAdv(tribe, id)).length;
 }
 export function medievalTechCount(tribe: Tribe): number {
   return MEDIEVAL_TECH_IDS.filter((id) => hasAdv(tribe, id)).length;
@@ -5354,6 +5776,15 @@ export interface Nation {
   officialLanguageId?: number | null;
   ideaShares?: Record<string, number>; ideaStance?: string; ideaRoute?: string;
   educationFund?: number; heritageDone?: boolean;
+  // empire layer: political form, imperial status, lifecycle, power,
+  // administrative/military cost, finance (debt, exchange, credit)
+  form?: EmpireForm; isEmpire?: boolean; empireSince?: number | null;
+  empireScore?: number; empireStreak?: number;
+  lifecycle?: Lifecycle; powerScore?: number; peakPower?: number;
+  influence?: number; powerTags?: string[];
+  adminCost?: number; militarySpend?: number;
+  debt?: number; exchangeRate?: number; creditRating?: number;
+  tradeBalance?: number; successorOf?: number | null;
 }
 export interface StateRelation {
   a: number; b: number; score: number; trust: number; grievance: number;
@@ -5552,6 +5983,12 @@ function checkAdvTechDiscovery(s: WorldState, tribe: Tribe, members: Resident[])
     if (def.id === "sailing" && !nearestNodes(s, tribe, "fish", 9).length) continue;
     if (def.id === "irrigation" && tribe.buildings.farms === 0) continue;
     if (def.id === "coinage" && tribe.store.ore < 2) continue;
+    if (def.id === "compass" && tribe.store.ore < 1 &&
+        !nearestNodes(s, tribe, "ore", 15).length) continue;
+    if ((def.id === "oceanSail" || def.id === "oceanGeography") &&
+        !isCoastalCell(s.biomes, tribe.x, tribe.y)) continue;
+    if (def.id === "bankingCredit" && tribe.stateId == null &&
+        (tribe.market ?? 0) < 40) continue;
     const discoverer = [...members.filter((p) => p.age >= 14)].sort((a, b) =>
       (b.skills[def.domain] + (b.pers?.curious ?? 50) * 0.34 + (b.pers?.wise ?? 50) * 0.24) -
       (a.skills[def.domain] + (a.pers?.curious ?? 50) * 0.34 + (a.pers?.wise ?? 50) * 0.24))[0];
@@ -6378,7 +6815,12 @@ function tickEconomy(s: WorldState, r: Rng, n: Nation) {
   n.wage = r1((2.6 + marketAvg / 26) * n.priceLevel * 10) / 10;
   // budget: wages, military upkeep, infrastructure, relief
   const wageBill = (n.officials.length + 1) * n.wage * 1.15;
-  const militaryBill = tribes.reduce((a, t) =>
+  // organized armies are paid by the military layer (military.ts);
+  // here only the informal hunter-militia stipend remains, so military
+  // spending is never settled twice
+  const hasArmies = (s.armies ?? []).some((a) => a.nationId === n.id &&
+    a.size > 0);
+  const militaryBill = hasArmies ? 0 : tribes.reduce((a, t) =>
     a + tribeMembers(s, t.id).filter((p) => p.job === "hunter").length, 0) * n.wage * 0.17;
   const infraBill = (tribes.some((t) => t.urban?.project) ? 14 + n.pop * 0.012 : 4) +
     cashIncome * 0.2;
@@ -6617,6 +7059,12 @@ function dominantGov(s: WorldState, n: Nation): GovKind {
   return capital?.gov ?? "election";
 }
 function dissolveState(s: WorldState, r: Rng, n: Nation, why: string) {
+  // provinces with real substance continue as successor states,
+  // inheriting laws, currency and part of the treasury (empire layer)
+  if ((s.provinces ?? []).some((p) => p.nationId === n.id &&
+      p.dissolvedYear == null && p.kind !== "core" && p.pop >= 260)) {
+    spawnSuccessors(s, r, empireCtx(), n);
+  }
   const tribes = n.tribeIds.map((id) => tribeById(s, id))
     .filter((t): t is Tribe => !!t && t.alive);
   // reserves return to member stores; the treasury is divided as goods
@@ -6864,23 +7312,40 @@ function judgeEras(s: WorldState, r: Rng, silent = false) {
     const nation = (s.states ?? []).find((n) => n.alive &&
       tribes.some((t) => n.tribeIds.includes(t.id)));
     const marketAvg = tribes.reduce((a, t) => a + (t.market ?? 0), 0) / tribes.length;
+    const companies = (s.companies ?? []).filter((c) =>
+      c.alive && c.civId === civ.id).length;
+    const ships = (s.ships ?? []).filter((sh) =>
+      sh.civId === civ.id && sh.phase !== "wrecked" &&
+      sh.phase !== "building").length;
     const econ = clamp(
       civ.wealth / Math.max(civ.pop, 1) * 1.5 + marketAvg * 0.34 +
       (nation?.currencyKind === "metal" ? 13 : nation?.currencyKind === "commodity" ? 8 : 0) +
-      (nation ? clamp(nation.outputTrend, -14, 14) * 0.4 : 0), 0, 100);
+      (nation ? clamp(nation.outputTrend, -14, 14) * 0.4 : 0) +
+      companies * 2.6 + ships * 1.5 +
+      (tribes.some((t) => hasAdv(t, "bankingCredit")) ? 7 : 0), 0, 100);
     const cohesion = tribes.reduce((a, t) => a + (t.culture?.cohesion ?? 50), 0) / tribes.length;
+    const literacyAvg = tribes.reduce((a, t) =>
+      a + (t.edu?.literacy ?? 0), 0) / tribes.length;
     const culture = clamp(cohesion * 0.42 + Math.min(18, Math.log10(civ.culture + 2) * 8) +
       tribes.reduce((a, t) => a + (t.urban?.buildings.school ?? 0) * 3.5 +
         (t.urban?.buildings.temple ?? 0) * 3.5, 0) +
       (tribes.some((t) => hasAdv(t, "philosophy")) ? 9 : 0) +
-      (tribes.some((t) => hasAdv(t, "writing")) ? 6 : 0), 0, 100);
+      (tribes.some((t) => hasAdv(t, "writing")) ? 6 : 0) +
+      literacyAvg * 0.16 +
+      (tribes.some((t) => hasAdv(t, "advPrinting")) ? 6 : 0), 0, 100);
     const govScore = Math.max(...tribes.map((t) =>
       t.gov === "hereditary" ? 44 : t.gov === "council" ? 38 :
       t.gov === "chiefdom" ? 36 : 24));
+    const provinces = nation
+      ? (s.provinces ?? []).filter((p) => p.nationId === nation.id &&
+          p.dissolvedYear == null).length
+      : 0;
     const inst = clamp(govScore +
       (nation ? (nation.polity === "alliance" ? 12 : 20) +
         nation.laws.length * 2.4 + nation.officials.length * 1.2 : 0) +
-      (tribes.some((t) => hasAdv(t, "lawcode")) ? 8 : 0), 0, 100);
+      (tribes.some((t) => hasAdv(t, "lawcode")) ? 8 : 0) +
+      provinces * 1.8 + (nation?.isEmpire ? 7 : 0) +
+      (tribes.some((t) => hasAdv(t, "doubleEntry")) ? 4 : 0), 0, 100);
     const score = tech * 0.26 + prod * 0.18 + pop * 0.14 +
       econ * 0.14 + culture * 0.13 + inst * 0.15;
     civ.eraParts = {
@@ -6904,9 +7369,28 @@ function judgeEras(s: WorldState, r: Rng, silent = false) {
         tribes.some((t) => (t.edu?.literacy ?? 0) > 28 ||
           (t.urban?.buildings.academy ?? 0) > 0 ||
           (t.urban?.buildings.library ?? 0) > 0),
+      // renaissance: medieval base + renaissance techs + literate,
+      // printing, questioning institutions — earned, never calendared
+      !!nation && tribes.some((t) => renaissanceTechCount(t) >= 5) &&
+        literacyAvg > 40 &&
+        (has("advPrinting") || has("experimentalScience") ||
+          has("advMath")) &&
+        tribes.some((t) => (t.urban?.buildings.academy ?? 0) > 0 ||
+          (t.urban?.buildings.library ?? 0) > 0 ||
+          (t.urban?.buildings.institute ?? 0) > 0),
+      // age of sail: ocean ships + compass + a genuinely known world +
+      // overseas presence or repeated ocean voyages + foreign contacts
+      !!nation && has("oceanSail") && has("compass") &&
+        (civ.knownCells ?? 0) / (W * H) > 0.3 &&
+        ((s.overseas ?? []).some((o) => o.alive &&
+            o.motherCivId === civ.id) ||
+          (s.ships ?? []).some((sh) => sh.civId === civ.id &&
+            (sh.kind === "ocean" || sh.kind === "explorer") &&
+            sh.voyages >= 3)) &&
+        (civ.contactCivs ?? []).length >= 2,
     ];
     let target = 0;
-    for (let i = 1; i <= 5; i++) {
+    for (let i = 1; i <= 7; i++) {
       if (score >= (ERA_SCORE[i] as number) && gates[i]) target = i;
     }
     const current = civ.eraIdx ?? 0;
@@ -7047,7 +7531,7 @@ function tickStateYear(s: WorldState, r: Rng) {
   }
   tickStateDiplomacy(s, r);
   tickFigures(s, r);
-  judgeEras(s, r);
+  // era judgement runs in tickYearBody after the empire layer
   // settlement building growth paid from the tribe store
   for (const tribe of aliveTribes(s)) {
     for (const st of tribe.settlements ?? []) {
