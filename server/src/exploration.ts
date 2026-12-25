@@ -579,13 +579,13 @@ export function tickOverseasYear(s: WorldState, r: RngLike, ctx: EmpireCtx) {
     const home = ctx.tribeById(s, ship.homeTribeId);
     if (!home?.alive) continue;
     const pop = ctx.popOf(ctx.members(s, home.id));
-    if (pop < 430) continue;
+    if (pop < 240) continue;
     const civ = s.civs.find((c) => c.id === ship.civId);
     if (!civ) continue;
     const nation = (s.states ?? []).find((n) =>
       n.id === ship.nationId && n.alive);
     const pressure = clamp(
-      (pop - 430) / 760 + (home.store.food > pop * 2 ? 0.3 : 0) +
+      (pop - 240) / 520 + (home.store.food > pop * 2 ? 0.3 : 0) +
       (nation && nation.treasury > nation.pop * 0.4 ? 0.3 : 0) +
       ((s.overseas ?? []).some((o) => o.motherCivId === civ.id) ? 0.18 : 0),
       0, 1.4);

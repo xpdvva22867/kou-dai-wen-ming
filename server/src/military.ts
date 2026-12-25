@@ -448,7 +448,7 @@ export function tickStateWars(s: WorldState, r: RngLike, ctx: EmpireCtx) {
             ((w.a === a.id && w.b === b.id) ||
              (w.a === b.id && w.b === a.id)))) continue;
         const rel = ctx.stateRelBetween(s, a.id, b.id);
-        if (rel.alliance || rel.score > -26) continue;
+        if (rel.alliance || rel.score > -16) continue;
         const capA = ctx.tribeById(s, a.capitalTribeId);
         const capB = ctx.tribeById(s, b.capitalTribeId);
         if (!capA || !capB) continue;
@@ -462,12 +462,17 @@ export function tickStateWars(s: WorldState, r: RngLike, ctx: EmpireCtx) {
           (rulerA?.pers?.brave ?? 50)) / 2;
         const powerA = nationArmyStrength(s, a.id) + a.pop * 0.05;
         const powerB = nationArmyStrength(s, b.id) + b.pop * 0.05;
+        const borderFriction = (s.provinces ?? []).some((p) =>
+          p.nationId === a.id && p.dissolvedYear == null &&
+          (s.provinces ?? []).some((q) => q.nationId === b.id &&
+            q.dissolvedYear == null &&
+            distCells(p.x, p.y, q.x, q.y) < 7)) ? 14 : 0;
         const tension = rel.grievance * 0.85 +
-          Math.max(0, -rel.score - 24) * 0.8 +
-          Math.max(0, ambition - 56) * 0.7 +
+          Math.max(0, -rel.score - 14) * 0.8 +
+          Math.max(0, ambition - 54) * 0.7 +
           (a.ideology === "开疆拓土" ? 16 : 0) +
-          (powerA > powerB * 1.5 ? 12 : 0);
-        if (tension < 74 || !r.chance(clamp((tension - 66) / 160, 0.02, 0.3))) {
+          (powerA > powerB * 1.5 ? 12 : 0) + borderFriction;
+        if (tension < 52 || !r.chance(clamp((tension - 44) / 130, 0.03, 0.32))) {
           continue;
         }
         const cause = rel.grievance > 44 ? "历史积怨与边境冲突"
