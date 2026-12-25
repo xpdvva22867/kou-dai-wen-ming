@@ -315,6 +315,16 @@ export function tickMaritimeYear(s: WorldState, r: RngLike, ctx: EmpireCtx) {
 /** Seasonal ship construction, sailing, storms and arrivals. */
 export function tickMaritimeSeason(s: WorldState, r: RngLike, ctx: EmpireCtx) {
   if (!Array.isArray(s.ships)) s.ships = [];
+  // crew lists only ever name the living
+  const aliveIds = new Set(s.residents
+    .filter((p) => p.tribeId != null).map((p) => p.id));
+  for (const ship of s.ships) {
+    ship.crewIds = ship.crewIds.filter((id) => aliveIds.has(id));
+    ship.passengerIds = ship.passengerIds.filter((id) => aliveIds.has(id));
+    if (ship.captainId != null && !aliveIds.has(ship.captainId)) {
+      ship.captainId = null;
+    }
+  }
   for (const ship of [...s.ships]) {
     const home = ctx.tribeById(s, ship.homeTribeId);
     if (ship.phase === "building") {

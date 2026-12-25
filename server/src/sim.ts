@@ -473,6 +473,16 @@ class Rng {
   int(a: number, b: number) { return Math.floor(this.range(a, b + 1)); }
   pick<T>(arr: readonly T[]): T { return arr[Math.floor(this.next() * arr.length)] as T; }
   chance(p: number) { return this.next() < p; }
+  /** Fisher-Yates shuffle: a random-comparator sort consumes a
+   *  nondeterministic number of RNG draws (engine pivot choices),
+   *  which would break seed reproducibility. */
+  shuffle<T>(arr: T[]): T[] {
+    for (let i = arr.length - 1; i > 0; i--) {
+      const j = Math.floor(this.next() * (i + 1));
+      [arr[i], arr[j]] = [arr[j] as T, arr[i] as T];
+    }
+    return arr;
+  }
 }
 
 // ---------- naming ----------
@@ -1756,7 +1766,7 @@ function tickTribeSeason(s: WorldState, r: Rng, tribe: Tribe) {
     quota[k] = Math.round(((weights[k] ?? 0) / totalWeight) * Math.max(0, workers.length - careQuota));
   }
   // individual choice within the tribe's needs: skill, traits, body state
-  const shuffled = [...workers].sort(() => r.next() - 0.5);
+  const shuffled = r.shuffle([...workers]);
   let careLeft = careQuota;
   const assignment = new Map<number, ActionKind>();
   for (const p of shuffled) {
@@ -5055,9 +5065,8 @@ function settleConflict(s: WorldState, r: Rng, conflict: Conflict, a: Tribe, b: 
     loser.settlements = loser.settlements.filter((x) => x.id !== ceded.id);
     winner.settlements = [...(winner.settlements ?? []), ceded].slice(0, 6);
     // some of the settlement's families stay and change allegiance
-    const families = tribeMembers(s, loser.id)
-      .filter((p) => p.age >= 14 && p.id !== loser.leaderId)
-      .sort(() => r.next() - 0.5);
+    const families = r.shuffle(tribeMembers(s, loser.id)
+      .filter((p) => p.age >= 14 && p.id !== loser.leaderId));
     let moved = 0;
     for (const p of families) {
       if (moved >= ceded.pop * 0.55) break;

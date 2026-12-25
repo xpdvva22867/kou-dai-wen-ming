@@ -32,10 +32,16 @@ export function roadQualityMap(s: WorldState): Map<number, number> {
   for (const road of s.roads ?? []) map.set(road.cell, road.q);
   return map;
 }
-/** Coarse version stamp: paths re-plan when the network grows materially. */
+/** Fingerprint of the road network for the path cache: any change to
+ *  which cells carry which quality re-plans paths, and two worlds with
+ *  different networks never share cached routes (determinism). */
 export function roadVersion(s: WorldState): number {
-  const total = (s.roads ?? []).reduce((a, r) => a + r.q, 0);
-  return Math.floor(total / 60);
+  let h = 2166136261;
+  for (const r of s.roads ?? []) {
+    h ^= r.cell * 4 + r.q;
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
 }
 
 /** Record traffic along a traversed path (caravans, expeditions, armies). */

@@ -243,6 +243,26 @@ function desiredSoldiers(s: WorldState, nation: Nation): number {
 export function tickMilitaryYear(s: WorldState, r: RngLike, ctx: EmpireCtx) {
   if (!Array.isArray(s.armies)) s.armies = [];
   if (!Array.isArray(s.stateWars)) s.stateWars = [];
+  // rolls only ever name the living; units of fallen nations disband
+  const aliveIds = new Set(s.residents
+    .filter((p) => p.tribeId != null).map((p) => p.id));
+  const aliveNations = new Set((s.states ?? [])
+    .filter((n) => n.alive).map((n) => n.id));
+  for (const unit of s.armies) {
+    unit.memberIds = unit.memberIds.filter((id) => aliveIds.has(id));
+    if (!aliveNations.has(unit.nationId) && unit.size > 0) {
+      demobilize(s, ctx, unit, "国家灭亡，军队解散返乡");
+    }
+  }
+  // disbanded units leave the rolls (their history lives in the
+  // permanent archive); keep only a recent tail for the panel
+  const empty = s.armies.filter((u) => u.size <= 0 &&
+    u.status === "demobilizing");
+  if (empty.length > 24) {
+    const drop = new Set(empty.slice(0, empty.length - 24)
+      .map((u) => u.id));
+    s.armies = s.armies.filter((u) => !drop.has(u.id));
+  }
   const nations = (s.states ?? []).filter((n) => n.alive);
   for (const nation of nations) {
     const tribes = nationTribes(s, nation, ctx);

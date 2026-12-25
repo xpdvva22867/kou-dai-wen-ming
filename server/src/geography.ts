@@ -143,7 +143,8 @@ export function findPath(
   const cacheable = !opts.blocked?.size;
   const key = cacheable
     ? `${biomeHash(biomes)}|${mode}|${start.x},${start.y}>${goal.x},${goal.y}|` +
-      `${opts.roadVersion ?? 0}|${(opts.deepPenalty ?? 1).toFixed(2)}`
+      `${opts.roadVersion ?? 0}|${opts.deepPenalty ?? 1}|` +
+      `${opts.seasonMul ?? 1}`
     : "";
   if (cacheable && pathCache.has(key)) {
     const hit = pathCache.get(key) ?? null;
