@@ -20,12 +20,13 @@ import { EncyclopediaPanel } from "./EncyclopediaPanel";
 import { StatePanel } from "./StatePanel";
 import { ObservePanel } from "./ObservePanel";
 import { EmpirePanel } from "./EmpirePanel";
+import { ObservatoryPanel } from "./ObservatoryPanel";
 import { PlanetMap, type FocusTarget } from "./PlanetMap";
 
 type StateData = ApiResponse<typeof api, "getState">;
 type GodKind = "bless" | "plague" | "meteor" | "quake" | "grantTech" | "grantWealth"
   | "addPop" | "miracle" | "peace" | "war" | "createCiv" | "creature" | "ruin" | "terraform";
-type Tab = "map" | "tribes" | "people" | "society" | "observe" | "states" | "empire" | "civs" | "history" | "god" | "world";
+type Tab = "map" | "tribes" | "people" | "society" | "observe" | "states" | "empire" | "civs" | "history" | "god" | "world" | "observatory";
 
 const SEASONS = ["春", "夏", "秋", "冬"];
 const BIOME_CN: Record<string, string> = {
@@ -207,6 +208,10 @@ export function App() {
           await api.ackAdvance({ jobId: v.jobId }).catch(() => null);
           break;
         }
+        if (job.status === "paused") {
+          setNotice(`推进已暂停：已推进 ${fmtSeasons(done)}/${fmtSeasons(total)} 并已保存，点「继续推进」恢复。`);
+          break;
+        }
         if (job.status === "cancelled") {
           jobAckedRef.current = v.jobId;
           setNotice(`已取消推进：已推进 ${fmtSeasons(done)}/${fmtSeasons(total)}，剩余部分放弃。`);
@@ -288,6 +293,36 @@ export function App() {
     }
   }, [refreshState]);
 
+  const pauseAdvance = useCallback(async (jobId: string) => {
+    try {
+      await callWithRetry(() => api.pauseAdvance({ jobId }));
+      // the running loop sees status=paused on its next chunk and stops
+      if (jobLoopRef.current !== jobId) {
+        setProgress(null);
+        setNotice("推进已暂停，进度已保存。");
+        await refreshState();
+      }
+    } catch (e) {
+      setNotice(friendlyError(e));
+    }
+  }, [refreshState]);
+
+  const resumeAdvance = useCallback(async (jobId: string) => {
+    try {
+      const { job } = await callWithRetry(() => api.resumeAdvance({ jobId }));
+      if (job?.status === "running") {
+        jobFailedRef.current = null;
+        advanceMut.mutate({
+          jobId: job.id, done: job.doneSeasons,
+          total: job.totalSeasons, year: job.year,
+        });
+      }
+    } catch (e) {
+      setNotice(friendlyError(e));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   // Resume a persisted job after refresh / remount / reopening, and
   // surface completion if the background job finished it while away.
   const savedJob = state?.advanceJob ?? null;
@@ -309,7 +344,7 @@ export function App() {
         jobId: savedJob.id, done: savedJob.doneSeasons,
         total: savedJob.totalSeasons, year: state?.year ?? savedJob.startedYear,
       });
-    } else if (jobAckedRef.current !== savedJob.id) {
+    } else if (savedJob.status !== "paused" && jobAckedRef.current !== savedJob.id) {
       jobAckedRef.current = savedJob.id;
       if (savedJob.status === "done" && savedJob.totalSeasons >= 40) {
         setNotice(`推进完成：已推进 ${fmtSeasons(savedJob.totalSeasons)}，当前 ${state?.year} 年。`);
@@ -537,8 +572,30 @@ export function App() {
               （当前 {progress.year} 年，刷新或退出后会自动继续到满额）
               {progress.retrying ? "，后台正忙，正在排队重试（不会重复推进）" : ""}
             </span>
+            <button type="button" aria-label="暂停本次推进"
+              onClick={() => void pauseAdvance(progress.jobId)}
+              className="rounded-full border border-[var(--border)] px-2.5 text-sm text-[var(--text)]">
+              暂停推进
+            </button>
             <button type="button" aria-label="取消本次推进"
               onClick={() => void cancelAdvance(progress.jobId)}
+              className="rounded-full border border-[var(--border)] px-2.5 text-sm text-[var(--text)]">
+              取消推进
+            </button>
+          </p>
+        ) : savedJob?.status === "paused" && !busy ? (
+          <p className="mt-1 flex flex-wrap items-center gap-2 text-xs text-[var(--teal)]" role="status">
+            <span>
+              推进任务已暂停：已推进 {fmtSeasons(savedJob.doneSeasons)}/{fmtSeasons(savedJob.totalSeasons)}，
+              还剩 {fmtSeasons(savedJob.totalSeasons - savedJob.doneSeasons)}，进度已保存。
+            </span>
+            <button type="button" aria-label={`继续推进剩余${fmtSeasons(savedJob.totalSeasons - savedJob.doneSeasons)}`}
+              onClick={() => void resumeAdvance(savedJob.id)}
+              className="rounded-full border border-[var(--border)] px-2.5 text-sm text-[var(--text)]">
+              继续推进
+            </button>
+            <button type="button" aria-label="取消本次推进"
+              onClick={() => void cancelAdvance(savedJob.id)}
               className="rounded-full border border-[var(--border)] px-2.5 text-sm text-[var(--text)]">
               取消推进
             </button>
@@ -626,7 +683,7 @@ export function App() {
             <div className="absolute bottom-3 left-3 right-3 rounded-2xl bg-[#12163a]/92 p-3 shadow-xl backdrop-blur sm:right-auto sm:max-w-sm">
               <p className="font-bold">{selectedResident.name}
                 <span className="ml-2 text-xs font-normal text-[var(--dim)]">
-                  {stageOf(selectedResident.age)} · {selectedResident.age.toFixed(0)}岁 · {selectedResident.sex}
+                  {stageOf(selectedResident.age)} · {Math.floor(selectedResident.age)}岁{(selectedResident.ageQ ?? 0) % 4 ? `${(selectedResident.ageQ ?? 0) % 4}季` : ""} · {selectedResident.sex}
                   {selectedResident.n > 1.01 ? ` · 代表${selectedResident.n.toFixed(0)}人之家户` : ""}
                 </span></p>
               <p className="mt-0.5 text-sm text-[var(--dim)]">
@@ -886,6 +943,9 @@ export function App() {
                 onLocate={locate}
                 legacy={<HistoryPanel state={state} />} />
             )}
+            {tab === "observatory" && (
+              <ObservatoryPanel onNotice={(text) => setNotice(text)} />
+            )}
             {tab === "god" && (
               <GodPanel state={state} selectedId={selectedCiv?.id ?? null}
                 onSelect={(id) => setSelectedCivId(id)} god={god} busy={busy} hasTile={!!tile} />
@@ -906,12 +966,13 @@ export function App() {
 
       {/* tab bar */}
       <nav ref={navRef} className="z-20 border-t border-[var(--border)] bg-[#12163a] pb-safe" aria-label="主导航">
-        <div className="no-scrollbar flex overflow-x-auto lg:mx-auto lg:grid lg:max-w-2xl lg:grid-cols-11 lg:overflow-visible">
+        <div className="no-scrollbar flex overflow-x-auto lg:mx-auto lg:grid lg:max-w-2xl lg:grid-cols-12 lg:overflow-visible">
           {([
             ["map", "🗺 地图"], ["tribes", "🏕 部落"], ["people", "👥 居民"],
             ["society", "🧬 社会"], ["observe", "🔭 观察"], ["states", "👑 国家"],
             ["empire", "🏛 帝国纪元"],
             ["civs", "♜ 文明"], ["history", "📚 百科"],
+            ["observatory", "📡 观测中心"],
             ["god", "✦ 神明"], ["world", "🌍 世界"],
           ] as [Tab, string][]).map(([t, label]) => {
             const [icon, text] = label.split(" ");
@@ -2034,7 +2095,11 @@ function WorldPanel({ data, state, onNew, onSwitch, onDeleteWorld, onSnapshot, o
             <div key={s.id} className="flex items-center gap-2 rounded-2xl border border-[var(--border)] p-3">
               <div className="min-w-0 flex-1">
                 <p className="truncate font-bold">{s.name}</p>
-                <p className="text-xs text-[var(--dim)]">{s.year} 年 · {new Date(s.createdAt).toLocaleString("zh-CN")}</p>
+                <p className="text-xs text-[var(--dim)]">
+                  {s.kind === "auto" ? "自动备份" : "手动快照"} · {s.year} 年
+                  {s.seasonCount != null ? `（累计${s.seasonCount}季）` : ""}
+                  · {new Date(s.createdAt).toLocaleString("zh-CN")}
+                </p>
               </div>
               <button type="button" aria-label={`回溯到快照${s.name}`} onClick={() => onRestore(s.id)}
                 className="rounded-full border border-[var(--border)] px-3 text-xs">回溯</button>
@@ -2070,19 +2135,38 @@ function WorldPanel({ data, state, onNew, onSwitch, onDeleteWorld, onSnapshot, o
             </label>
           </div>
           <p className="text-xs text-[var(--dim)]">
-            文明越多，每个文明分到的人口越少，建议同时调高初始人口。创世之后，部落分裂、迁徙与独立
+            初始人口会精确分配给各文明，合计严格等于设定值。创世之后，部落分裂、迁徙与独立
             还会自然诞生更多文明——总数不受创世数量限制。
           </p>
+          {Number.isInteger(population) && Number.isInteger(civCount) &&
+            population >= 100 && population <= 20000 &&
+            civCount >= 1 && civCount <= 32 && (
+            <p className={`text-xs ${population / civCount < 24
+              ? "text-[var(--accent)]" : "text-[var(--dim)]"}`} role="status">
+              平均每个文明约 {Math.floor(population / civCount)} 人。
+              {population / civCount < 24
+                ? `低于约24人的生存线，文明可能很快因饥饿与近亲衰退而消亡；建议把初始人口提高到至少 ${civCount * 24}，或把文明数降到 ${Math.max(1, Math.floor(population / 24))} 个以内。仍可按当前参数创世。`
+                : "人口规模可以支撑文明存活与繁衍。"}
+            </p>
+          )}
           {formError && <p className="text-sm text-red-300" role="alert">{formError}</p>}
           <button type="button" aria-label="创建新世界"
             onClick={() => {
               if (!name.trim()) { setFormError("请先给新星球起个名字。"); return; }
+              if (!Number.isInteger(population) || population < 100 || population > 20000) {
+                setFormError("初始人口必须是 100–20000 的整数，不会替你悄悄改数。"); return;
+              }
+              if (!Number.isInteger(civCount) || civCount < 1 || civCount > 32) {
+                setFormError("原始文明数必须是 1–32 的整数。"); return;
+              }
+              if (population < civCount) {
+                setFormError("初始人口不能少于文明数，每个文明至少要分到1人。"); return;
+              }
               setFormError("");
               onNew({
                 name: name.trim(),
                 seed: seed.trim() || `seed-${Math.floor(Math.random() * 900000 + 100000)}`,
-                population: Math.max(100, Math.min(20000, population || 1000)),
-                civCount: Math.max(1, Math.min(32, civCount || 3)),
+                population, civCount,
               });
             }}
             className="w-full rounded-xl bg-[var(--accent)] py-2.5 font-bold text-[var(--on-accent)]">

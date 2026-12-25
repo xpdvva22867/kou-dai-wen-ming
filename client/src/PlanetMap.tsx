@@ -362,6 +362,7 @@ export function PlanetMap({ state, selectedCivId, tile, onSelect, focus,
 
     const draw = (now: number) => {
       raf = requestAnimationFrame(draw);
+      if (document.hidden) return; // no drawing while the page is hidden
       if (now - lastDraw < 33) return; // ~30fps is plenty and kind to phones
       const dt = Math.min(0.1, (now - lastDraw) / 1000 || 0.033);
       lastDraw = now;

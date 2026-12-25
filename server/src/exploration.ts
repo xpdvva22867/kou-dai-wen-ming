@@ -310,6 +310,7 @@ export function launchExpedition(
   };
   for (const p of members) {
     p.expeditionId = expedition.id;
+    ctx.noteRecruited(s, p.n);
     ctx.log(p, `${s.year}年随${leader.name}出发${kind === "sea" ? "远航" : "远行"}探索未知之地。`);
   }
   ctx.addMem(leader, `${s.year}年率队探索未知之地，目标在${target.x},${target.y}一带`);
@@ -402,7 +403,9 @@ export function tickExpeditionsSeason(
     if (r.chance(dangerP)) {
       const victim = r.pick(members);
       if (victim.n > 1.01) {
-        victim.n = Math.round(victim.n * 0.55 * 100) / 100;
+        const newN = Math.round(victim.n * 0.55 * 100) / 100;
+        ctx.noteDeath(s, Math.round((victim.n - newN) * 100) / 100, "在探险途中遇难");
+        victim.n = newN;
         victim.health = clamp(victim.health - 30, 2, 100);
       } else if (victim.id !== expedition.leaderId || r.chance(0.4)) {
         ctx.killResident(s, victim, "在探险途中遇难");
@@ -666,6 +669,7 @@ function dispatchMigrants(
     hide: Math.round(people * 0.3) };
   home.store.wood = Math.max(0, home.store.wood - people * 0.7);
   home.store.hide = Math.max(0, home.store.hide - people * 0.3);
+  ctx.noteColonists(s, people);
   ship.passengerIds = migrants.map((p) => p.id);
   for (const p of migrants) {
     p.shipId = ship.id;
@@ -756,6 +760,7 @@ export function handleMigrantArrival(
     p.y = ship.y + r.range(-1, 1);
     ctx.log(p, `${s.year}年在海外登陆，建立${cityName}。`);
   }
+  ctx.invalidateIndex(s);
   ctx.electLeader(s, r, tribe, migrants, false);
   const nation = (s.states ?? []).find((n) =>
     n.id === ship.nationId && n.alive);

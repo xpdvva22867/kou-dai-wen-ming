@@ -16,6 +16,13 @@ export interface ArchiveEntry {
   /** unique within the world (drawn from the world id counter) */
   id: number;
   year: number;
+  /** precise timeline position (stability layer): season 0-3, the
+   *  world's cumulative season counter, and the event sequence number.
+   *  Snapshot branches cut ancestors at (seasonCount, seq) so events
+   *  from an abandoned future in the same year/season cannot leak in. */
+  season: number;
+  seasonCount: number;
+  seq: number;
   /** 国家 / 宗教 / 科技 / 文化 / 家族 / 人物 / 语言 / 教育 / 作品 / 奇观 /
    *  遗迹 / 思想 / 时代 / 冲突 / 外交 / 经济 / 建设 / 城市 / 部落 / 创世 … */
   kind: string;
@@ -45,6 +52,8 @@ export interface ArchiveIds {
 /** Structural view of the world state the archive needs (avoids a cycle). */
 export interface ArchiveHost {
   year: number;
+  season?: number;
+  seasonCount?: number;
   nextId: number;
   pendingArchive?: ArchiveEntry[];
 }
@@ -59,9 +68,13 @@ export function pushArchive(
   s: ArchiveHost, kind: string, title: string, body: string, ids: ArchiveIds = {},
 ): ArchiveEntry {
   if (!Array.isArray(s.pendingArchive)) s.pendingArchive = [];
+  const id = s.nextId++;
   const entry: ArchiveEntry = {
-    id: s.nextId++,
+    id,
     year: s.year,
+    season: s.season ?? 0,
+    seasonCount: s.seasonCount ?? 0,
+    seq: id,
     kind,
     title,
     body,

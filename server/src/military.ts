@@ -176,6 +176,7 @@ function raiseUnit(
   };
   for (const p of members) {
     p.armyId = unit.id;
+    ctx.noteRecruited(s, p.n);
     if (p.job !== "general") p.job = kind === "navy" ? "sailor" : "soldier";
     ctx.log(p, `${s.year}年应征入伍，编入${unit.name}。`);
   }
@@ -429,8 +430,11 @@ function unitCasualties(
       }
     } else {
       const lost = p.n * clamp(severity, 0, 0.75);
-      deaths += lost;
-      p.n = Math.round((p.n - lost) * 100) / 100;
+      const newN = Math.round((p.n - lost) * 100) / 100;
+      const actualLost = Math.round((p.n - newN) * 100) / 100;
+      deaths += actualLost;
+      ctx.noteDeath(s, actualLost, cause);
+      p.n = newN;
       if (p.n < 0.5) { ctx.killResident(s, p, cause); continue; }
     }
     p.health = clamp(p.health - severity * r.range(16, 40), 2, 100);
@@ -571,9 +575,16 @@ export function tickStateWars(s: WorldState, r: RngLike, ctx: EmpireCtx) {
         .filter((p) => !p.armyId && p.age >= 14);
       for (const p of members.slice(0, 6)) {
         if (r.chance(0.16 + margin * 0.2)) {
-          deathsLoser += p.n * 0.4;
-          if (p.n > 1.01) p.n = Math.round(p.n * 0.6 * 100) / 100;
-          else ctx.killResident(s, p, "在战争波及中死去");
+          if (p.n > 1.01) {
+            const newN = Math.round(p.n * 0.6 * 100) / 100;
+            const actualLost = Math.round((p.n - newN) * 100) / 100;
+            deathsLoser += actualLost;
+            ctx.noteDeath(s, actualLost, "在战争波及中死去");
+            p.n = newN;
+          } else {
+            deathsLoser += p.n;
+            ctx.killResident(s, p, "在战争波及中死去");
+          }
         }
       }
       tribe.unrest = clamp((tribe.unrest ?? 20) + 7, 0, 100);

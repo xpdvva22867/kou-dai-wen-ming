@@ -197,6 +197,7 @@ function assignCrew(
   ship.crewIds = crew.map((p) => p.id);
   for (const p of crew) {
     p.shipId = ship.id;
+    ctx.noteRecruited(s, p.n);
     if (p.job !== "general") p.job = "sailor";
     ctx.log(p, `${s.year}年登上${ship.name}，成为船员。`);
   }

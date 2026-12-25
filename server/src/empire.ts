@@ -44,6 +44,12 @@ export interface EmpireCtx {
   eraName(idx: number): string;
   deposit(tribe: Tribe, pop: number, kind: ResourceKind, amount: number): void;
   killResident(s: WorldState, p: Resident, cause: string): void;
+  /** population bookkeeping (stability layer) */
+  noteDeath(s: WorldState, n: number, cause: string): void;
+  noteMigration(s: WorldState, n: number): void;
+  noteRecruited(s: WorldState, n: number): void;
+  noteColonists(s: WorldState, n: number): void;
+  invalidateIndex(s: WorldState): void;
   relationBetween(s: WorldState, a: number, b: number): TribeRelation;
   exchangeKnowledge(s: WorldState, r: RngLike, a: Tribe, b: Tribe, strength: number): void;
   noteCultureContact(s: WorldState, host: Tribe, source: Tribe, amount: number): void;
