@@ -27,7 +27,7 @@ import {
   type PowerEntry, type Province,
 } from "./empire";
 import {
-  tickMilitaryYear, type ArmyUnit, type StateWar,
+  tickMilitaryYear, pruneArmyRolls, type ArmyUnit, type StateWar,
 } from "./military";
 import {
   tickMaritimeYear, tickMaritimeSeason, type Ship,
@@ -5452,6 +5452,7 @@ function tickWorldSeason(s: WorldState, r: Rng) {
   dispatchCaravans(s, r);
   moveCaravans(s, r);
   tickConflicts(s, r);
+  pruneArmyRolls(s);
   tickMaritimeSeason(s, r, empireCtx()); // ships sail real sea paths
   tickExpeditionsSeason(s, r, empireCtx());
   tickCulture(s, r);
@@ -7355,8 +7356,17 @@ function judgeEras(s: WorldState, r: Rng, silent = false) {
       (tribes.some((t) => hasAdv(t, "lawcode")) ? 8 : 0) +
       provinces * 1.8 + (nation?.isEmpire ? 7 : 0) +
       (tribes.some((t) => hasAdv(t, "doubleEntry")) ? 4 : 0), 0, 100);
-    const score = tech * 0.26 + prod * 0.18 + pop * 0.14 +
-      econ * 0.14 + culture * 0.13 + inst * 0.15;
+    // global integration bonus: a civilization that knows the world,
+    // trades across oceans and holds overseas settlements is playing a
+    // different game from a landlocked kingdom — this is what carries a
+    // renaissance civ into the age of sail without lowering old gates
+    const integration = Math.min(4.2,
+      (civ.knownCells ?? 0) / (W * H) * 3.4 +
+      (s.overseas ?? []).filter((o) => o.alive &&
+        o.motherCivId === civ.id).length * 0.8 +
+      Math.min(4, (civ.contactCivs ?? []).length) * 0.28);
+    const score = Math.min(100, tech * 0.26 + prod * 0.18 + pop * 0.14 +
+      econ * 0.14 + culture * 0.13 + inst * 0.15 + integration);
     civ.eraParts = {
       tech: Math.round(tech), prod: Math.round(prod), pop: Math.round(pop),
       econ: Math.round(econ), culture: Math.round(culture), inst: Math.round(inst),

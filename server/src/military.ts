@@ -240,6 +240,20 @@ function desiredSoldiers(s: WorldState, nation: Nation): number {
 
 /** Yearly military tick: raise/maintain/demobilize, pay upkeep from the
  *  real treasury, train, and settle state wars. */
+/** Seasonal roll-keeping: dead soldiers leave the rolls promptly. */
+export function pruneArmyRolls(s: WorldState) {
+  if (!Array.isArray(s.armies) || !s.armies.length) return;
+  const aliveIds = new Set(s.residents
+    .filter((p) => p.tribeId != null).map((p) => p.id));
+  for (const unit of s.armies) {
+    if (unit.memberIds.some((id) => !aliveIds.has(id))) {
+      unit.memberIds = unit.memberIds.filter((id) => aliveIds.has(id));
+      unit.size = Math.round(unit.memberIds
+        .reduce((a, id) => a + (s.residents.find((p) => p.id === id)?.n ?? 0), 0));
+    }
+  }
+}
+
 export function tickMilitaryYear(s: WorldState, r: RngLike, ctx: EmpireCtx) {
   if (!Array.isArray(s.armies)) s.armies = [];
   if (!Array.isArray(s.stateWars)) s.stateWars = [];
