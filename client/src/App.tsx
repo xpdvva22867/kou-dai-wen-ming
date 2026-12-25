@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
+import { SafeAreaTopScrim, setFailureNoticeText } from "@hatch/space-sdk/client";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { api, type ApiResponse } from "./api";
@@ -35,10 +35,76 @@ const BIOME_CN: Record<string, string> = {
 
 const fmt = (n: number) => Math.round(n).toLocaleString("zh-CN");
 const score = (c: Civ) => c.pop + c.tech * 220 + c.wealth * 0.6 + c.culture * 90;
+const fmtSeasons = (seasons: number) => seasons < 4
+  ? `${seasons}季`
+  : `${Number.isInteger(seasons / 4) ? seasons / 4 : (seasons / 4).toFixed(1)}年`;
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+/** Never surface the platform's English busy/timeout text: the page speaks
+ *  Chinese, and the save is safe either way. */
+function friendlyError(e: unknown): string {
+  const msg = e instanceof Error ? e.message : "";
+  if (/busy|try again in a moment/i.test(msg)) {
+    return "后台正忙，这次操作没有完成，存档不受影响，请稍后再试。";
+  }
+  if (/timeout|timed out/i.test(msg)) return "这次操作等待太久，存档不受影响，请稍后再试。";
+  if (/network|fetch|connection|offline/i.test(msg)) {
+    return "网络连接不稳定，存档不受影响，请稍后再试。";
+  }
+  if (/[一-鿿]/.test(msg)) return msg;
+  return "操作失败，存档不受影响，请重试。";
+}
+setFailureNoticeText((_error, message) => friendlyError(new Error(message)));
+
+type ActionErrorLike = {
+  status?: number; retryAfterMs?: number; retrySafe?: boolean; message?: string;
+};
+
+/** Busy/backpressure and transient failures are worth queueing behind:
+ *  advance chunks carry an idempotency token and catch-up follows the
+ *  shared watermark, so retrying can never simulate time twice. */
+function isRetryable(e: unknown): boolean {
+  const err = (e ?? {}) as ActionErrorLike;
+  const msg = err.message ?? "";
+  if (/世界已切换|至少保留|不存在|已停止/.test(msg)) return false;
+  if (err.retrySafe === true) return true;
+  if (err.status === 429 || (err.status != null && err.status >= 500)) return true;
+  return /busy|timeout|timed out|network|fetch|temporarily|try again/i.test(msg);
+}
+
+async function callWithRetry<T>(
+  fn: () => Promise<T>,
+  onRetrying?: (retrying: boolean) => void,
+): Promise<T> {
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    try {
+      const result = await fn();
+      onRetrying?.(false);
+      return result;
+    } catch (e) {
+      lastError = e;
+      if (!isRetryable(e) || attempt === 7) break;
+      onRetrying?.(true);
+      const hinted = (e as ActionErrorLike).retryAfterMs;
+      const backoff = Math.min(8000, 800 * 2 ** attempt);
+      await sleep(Math.max(hinted ?? 0, backoff) + Math.random() * 300);
+    }
+  }
+  onRetrying?.(false);
+  throw lastError;
+}
 
 export function App() {
   const qc = useQueryClient();
-  const query = useQuery({ queryKey: ["state"], queryFn: () => api.getState({}), staleTime: Infinity });
+  const query = useQuery({
+    queryKey: ["state"], queryFn: () => api.getState({}),
+    staleTime: Infinity, refetchOnWindowFocus: false, refetchOnReconnect: false,
+  });
+  const state: WorldState | null = useMemo(() => {
+    if (!query.data) return null;
+    try { return JSON.parse(query.data.world.state) as WorldState; } catch { return null; }
+  }, [query.data]);
   const [tab, setTab] = useState<Tab>("map");
   const [notice, setNotice] = useState<string | null>(null);
   const [playing, setPlaying] = useState(false);
@@ -66,48 +132,191 @@ export function App() {
       ?.scrollIntoView({ inline: "center", block: "nearest", behavior: "smooth" });
   }, [tab]);
 
-  const onData = (d: StateData) => {
+  // The mutation response already carries the fresh world; recording a
+  // local invalidation (without refetching) stops the SDK bridge from
+  // refetching the whole multi-MB state again a second later. Other open
+  // clients still receive the server invalidation and refresh.
+  const suppressRefetch = useCallback(() => {
+    void qc.invalidateQueries({ queryKey: ["state"], refetchType: "none" });
+  }, [qc]);
+  const onData = useCallback((d: StateData) => {
     qc.setQueryData(["state"], d);
+    suppressRefetch();
     if (d.notice) setNotice(d.notice);
+  }, [qc, suppressRefetch]);
+  useEffect(() => { if (query.data) suppressRefetch(); }, [query.data, suppressRefetch]);
+  const onError = (e: unknown) => setNotice(friendlyError(e));
+
+  const [progress, setProgress] = useState<
+    { done: number; total: number; retrying: boolean } | null>(null);
+  const [catchingUp, setCatchingUp] = useState<
+    { remaining: number; retrying: boolean } | null>(null);
+  const [pendingResume, setPendingResume] = useState<
+    { seasons: number; worldId: number } | null>(null);
+  const [queuedAdvance, setQueuedAdvance] = useState<
+    { seasons: number; worldId: number } | null>(null);
+
+  const refreshState = useCallback(async (): Promise<boolean> => {
+    const data = await callWithRetry(() => api.getState({})).catch(() => null);
+    if (!data) return false;
+    onData(data);
+    return true;
+  }, [onData]);
+
+  /** Advance in bounded, idempotent chunks (~1.5s each, size adapts to how
+   *  heavy this world is) instead of one +100年 request that holds the
+   *  world lock until the platform calls it busy. Busy chunks queue and
+   *  retry with the same token, so time is never lost or doubled. */
+  const runAdvance = useCallback(async (v: { seasons: number; worldId: number }) => {
+    const total = v.seasons;
+    const opId = `adv-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    setPendingResume(null);
+    setNotice(null);
+    let done = 0;
+    let chunk = Math.min(4, total);
+    setProgress({ done, total, retrying: false });
+    try {
+      while (done < total) {
+        const n = Math.min(chunk, total - done);
+        const started = Date.now();
+        await callWithRetry(
+          () => api.advanceChunk({
+            worldId: v.worldId, seasons: n,
+            token: `${opId}-${done}`, final: done + n >= total,
+          }),
+          (retrying) => setProgress({ done, total, retrying }),
+        );
+        done += n;
+        setProgress({ done, total, retrying: false });
+        const duration = Math.max(1, Date.now() - started);
+        const ideal = Math.round((n * 1500) / duration);
+        chunk = Math.max(1, Math.min(20, n * 2, Math.max(1, ideal)));
+      }
+    } catch (e) {
+      setProgress(null);
+      setPlaying(false);
+      await refreshState();
+      const remaining = total - done;
+      if (remaining > 0 && !/世界已切换/.test(e instanceof Error ? e.message : "")) {
+        setPendingResume({ seasons: remaining, worldId: v.worldId });
+        setNotice(`推进到 ${fmtSeasons(done)}/${fmtSeasons(total)} 时后台正忙，已推进的部分已保存，可继续推进剩余 ${fmtSeasons(remaining)}。`);
+      } else {
+        setNotice(friendlyError(e));
+      }
+      return;
+    }
+    setProgress(null);
+    suppressRefetch();
+    if (!(await refreshState())) {
+      setNotice("推进已保存，页面刷新稍后会自动同步。");
+      void qc.invalidateQueries({ queryKey: ["state"] });
+    }
+  }, [qc, refreshState, suppressRefetch]);
+  const advanceMut = useMutation({ mutationFn: runAdvance, onError });
+  const startAdvance = (seasons: number) => {
+    if (!query.data || advanceMut.isPending) return;
+    // Clicking during offline catch-up queues behind it instead of
+    // colliding with it (or being swallowed by a disabled button).
+    if (catchingUp) {
+      const worldId = query.data.world.id;
+      // Accumulate every click: +1季 then +10年 queues both, none is lost.
+      setQueuedAdvance((prev) => prev && prev.worldId === worldId
+        ? { seasons: prev.seasons + seasons, worldId }
+        : { seasons, worldId });
+      return;
+    }
+    advanceMut.mutate({ seasons, worldId: query.data.world.id });
   };
-  const onError = (e: unknown) => setNotice(e instanceof Error ? e.message : "操作失败，请重试");
-  const tickMut = useMutation({ mutationFn: (years: number) => api.tick({ years }), onSuccess: onData, onError });
-  const stepMut = useMutation({ mutationFn: (seasons: number) => api.step({ seasons }), onSuccess: onData, onError });
+  useEffect(() => {
+    if (catchingUp || !queuedAdvance || advanceMut.isPending) return;
+    const queued = queuedAdvance;
+    setQueuedAdvance(null);
+    advanceMut.mutate(queued);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [catchingUp, queuedAdvance, advanceMut.isPending]);
+
+  // Offline catch-up continues in chunks after the first one getState ran:
+  // a long absence no longer simulates up to 60 years in a single request.
+  const catchUpRunning = useRef(false);
+  const catchUpAttempted = useRef<string | null>(null);
+  useEffect(() => {
+    if (!query.data || !state?.offlineEnabled || catchUpRunning.current
+      || advanceMut.isPending) return;
+    const remaining = Math.min(240,
+      Math.floor((Date.now() - state.lastAdvancedAt) / 150000));
+    if (remaining <= 0) return;
+    const key = `${query.data.world.id}:${state.lastAdvancedAt}`;
+    if (catchUpAttempted.current === key) return;
+    catchUpAttempted.current = key;
+    catchUpRunning.current = true;
+    setCatchingUp({ remaining, retrying: false });
+    void (async () => {
+      let left = remaining;
+      try {
+        for (let guard = 0; left > 0 && guard < 20; guard++) {
+          const res = await callWithRetry(
+            () => api.catchUpChunk({ final: false }),
+            (retrying) => setCatchingUp({ remaining: left, retrying }),
+          );
+          left = res.remainingSeasons;
+          setCatchingUp({ remaining: left, retrying: false });
+          if (res.advancedSeasons === 0) break;
+        }
+        suppressRefetch();
+        await refreshState();
+      } catch {
+        setNotice("离线补算暂时繁忙，已补算的部分已保存，稍后重新打开会继续补算。");
+      } finally {
+        catchUpRunning.current = false;
+        setCatchingUp(null);
+      }
+    })();
+  }, [query.data, state?.offlineEnabled, state?.lastAdvancedAt,
+    advanceMut.isPending, refreshState, suppressRefetch]);
   const godMut = useMutation({
     mutationFn: (v: { kind: GodKind; civId: number | null; x: number | null; y: number | null }) => api.god(v),
     onSuccess: onData, onError,
   });
   const newWorldMut = useMutation({
     mutationFn: (v: { name: string; seed: string; population: number; civCount: number }) => api.newWorld(v),
-    onSuccess: (d) => { onData(d); setTab("map"); setSelectedCivId(null); setTile(null); },
+    onSuccess: (d) => {
+      onData(d); setTab("map"); setSelectedCivId(null); setTile(null);
+      setPendingResume(null); setQueuedAdvance(null); setPlaying(false);
+    },
     onError,
   });
-  const switchMut = useMutation({ mutationFn: (worldId: number) => api.switchWorld({ worldId }), onSuccess: onData, onError });
+  const switchMut = useMutation({
+    mutationFn: (worldId: number) => api.switchWorld({ worldId }),
+    onSuccess: (d) => { onData(d); setPendingResume(null); setQueuedAdvance(null); setPlaying(false); },
+    onError,
+  });
   const deleteWorldMut = useMutation({ mutationFn: (worldId: number) => api.deleteWorld({ worldId }), onSuccess: onData, onError });
   const snapMut = useMutation({ mutationFn: (name: string) => api.saveSnapshot({ name }), onSuccess: onData, onError });
   const restoreMut = useMutation({ mutationFn: (snapshotId: number) => api.restoreSnapshot({ snapshotId }), onSuccess: onData, onError });
   const deleteSnapMut = useMutation({ mutationFn: (snapshotId: number) => api.deleteSnapshot({ snapshotId }), onSuccess: onData, onError });
   const offlineMut = useMutation({ mutationFn: (enabled: boolean) => api.setOffline({ enabled }), onSuccess: onData, onError });
 
-  const busy = tickMut.isPending || stepMut.isPending || godMut.isPending;
+  const busy = advanceMut.isPending || godMut.isPending || catchingUp != null;
+  // Advance clicks during catch-up queue (see startAdvance), so those
+  // buttons stay enabled then; god interventions still wait.
+  const advanceDisabled = advanceMut.isPending || godMut.isPending;
   useEffect(() => {
     if (!playing) return;
-    const id = setInterval(() => { if (!stepMut.isPending) stepMut.mutate(speed); }, 1500);
+    const id = setInterval(() => {
+      if (!advanceMut.isPending && !catchUpRunning.current && query.data) {
+        advanceMut.mutate({ seasons: speed, worldId: query.data.world.id });
+      }
+    }, 1500);
     return () => clearInterval(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [playing, speed, stepMut.isPending]);
-
-  const state: WorldState | null = useMemo(() => {
-    if (!query.data) return null;
-    try { return JSON.parse(query.data.world.state) as WorldState; } catch { return null; }
-  }, [query.data]);
+  }, [playing, speed, advanceMut.isPending, query.data?.world.id]);
 
   if (query.isPending || !state || !query.data) {
     return (
       <div className="flex min-h-dvh flex-col items-center justify-center gap-3 bg-[var(--bg)] text-[var(--text)]">
         <div className="animate-floaty text-5xl" aria-hidden>✦</div>
         <p className="font-display text-lg">造物主正在点亮起源星…</p>
-        {query.error && <p className="text-sm text-red-300">加载失败：{String(query.error)}</p>}
+        {query.error && <p className="text-sm text-red-300">加载失败：{friendlyError(query.error)}</p>}
       </div>
     );
   }
@@ -171,11 +380,11 @@ export function App() {
                 className="rounded-full border border-[var(--border)] px-2.5 text-sm text-[var(--text)]">
                 {speed === 1 ? "1季/步" : speed === 4 ? "1年/步" : speed === 20 ? "5年/步" : "20年/步"}
               </button>
-              <button type="button" aria-label="推进一个季节" disabled={busy}
-                onClick={() => stepMut.mutate(1)}
+              <button type="button" aria-label="推进一个季节" disabled={advanceDisabled}
+                onClick={() => startAdvance(1)}
                 className="rounded-full border border-[var(--border)] px-2.5 text-sm text-[var(--text)] disabled:opacity-40">+1季</button>
-              <button type="button" aria-label="推进十年" disabled={busy}
-                onClick={() => tickMut.mutate(10)}
+              <button type="button" aria-label="推进十年" disabled={advanceDisabled}
+                onClick={() => startAdvance(40)}
                 className="rounded-full border border-[var(--border)] px-2.5 text-sm text-[var(--text)] disabled:opacity-40">+10年</button>
             </span>
           </div>
@@ -193,8 +402,8 @@ export function App() {
             <span>气候 <b className="text-[var(--text)]">
               {state.climate > 0.25 ? "温暖期" : state.climate < -0.25 ? "寒冷期" : "温和"}</b></span>
             <span>种子 {state.seed}</span>
-            <button type="button" aria-label="推进一百年" disabled={busy}
-              onClick={() => tickMut.mutate(100)}
+            <button type="button" aria-label="推进一百年" disabled={advanceDisabled}
+              onClick={() => startAdvance(400)}
               className="rounded-full border border-[var(--border)] px-2.5 text-sm text-[var(--text)] disabled:opacity-40 md:hidden">+100年</button>
           </div>
           <div className="order-2 ml-auto flex items-center gap-1.5 md:order-3">
@@ -208,14 +417,14 @@ export function App() {
               className="hidden rounded-full border border-[var(--border)] px-2.5 text-sm md:inline-block">
               {speed === 1 ? "1季/步" : speed === 4 ? "1年/步" : speed === 20 ? "5年/步" : "20年/步"}
             </button>
-            <button type="button" aria-label="推进一个季节" disabled={busy}
-              onClick={() => stepMut.mutate(1)}
+            <button type="button" aria-label="推进一个季节" disabled={advanceDisabled}
+              onClick={() => startAdvance(1)}
               className="hidden rounded-full border border-[var(--border)] px-2.5 text-sm disabled:opacity-40 md:inline-block">+1季</button>
-            <button type="button" aria-label="推进十年" disabled={busy}
-              onClick={() => tickMut.mutate(10)}
+            <button type="button" aria-label="推进十年" disabled={advanceDisabled}
+              onClick={() => startAdvance(40)}
               className="hidden rounded-full border border-[var(--border)] px-2.5 text-sm disabled:opacity-40 md:inline-block">+10年</button>
-            <button type="button" aria-label="推进一百年" disabled={busy}
-              onClick={() => tickMut.mutate(100)}
+            <button type="button" aria-label="推进一百年" disabled={advanceDisabled}
+              onClick={() => startAdvance(400)}
               className="hidden rounded-full border border-[var(--border)] px-2.5 text-sm disabled:opacity-40 md:inline-block">+100年</button>
             <button type="button" aria-label={headerOpen ? "收起世界指标" : "展开世界指标"}
               aria-expanded={headerOpen} onClick={() => setHeaderOpen(!headerOpen)}
@@ -224,7 +433,29 @@ export function App() {
             </button>
           </div>
         </div>
-        {busy && <p className="mt-1 text-xs text-[var(--teal)]" role="status">世界演化中…</p>}
+        {progress ? (
+          <p className="mt-1 text-xs text-[var(--teal)]" role="status">
+            世界演化中…已推进 {fmtSeasons(progress.done)}/{fmtSeasons(progress.total)}
+            {progress.retrying ? "，后台正忙，正在排队重试（不会重复推进）" : ""}
+          </p>
+        ) : catchingUp ? (
+          <p className="mt-1 text-xs text-[var(--teal)]" role="status">
+            正在补算离线演化，还剩约{fmtSeasons(catchingUp.remaining)}…
+            {catchingUp.retrying ? "后台正忙，正在排队重试" : ""}
+            {queuedAdvance ? `已排队：补算后推进${fmtSeasons(queuedAdvance.seasons)}` : ""}
+          </p>
+        ) : pendingResume && !busy ? (
+          <p className="mt-1 flex items-center gap-2 text-xs text-[var(--teal)]" role="status">
+            上次推进还剩{fmtSeasons(pendingResume.seasons)}未完成，已推进的部分已保存。
+            <button type="button" aria-label={`继续推进剩余${fmtSeasons(pendingResume.seasons)}`}
+              onClick={() => advanceMut.mutate(pendingResume)}
+              className="rounded-full border border-[var(--border)] px-2.5 text-sm text-[var(--text)]">
+              继续推进
+            </button>
+          </p>
+        ) : busy ? (
+          <p className="mt-1 text-xs text-[var(--teal)]" role="status">世界演化中…</p>
+        ) : null}
       </header>
 
       {state.briefing && !briefingDismissed && (

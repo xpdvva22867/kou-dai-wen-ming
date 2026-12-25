@@ -413,6 +413,10 @@ export interface WorldState {
   // real time is ever simulated twice. Migrated in place for old saves.
   lastAdvancedAt: number; lastAutoAt: number | null;
   lastAutoSeasons: number; lastAutoLabel: string | null;
+  // idempotency token of the last client advance chunk actually applied:
+  // a chunk retried after a busy/timeout response is recognised and not
+  // simulated twice (optional: old saves simply have none yet)
+  lastAdvanceToken?: string | null;
   nextId: number; climate: number; // -1 cold .. 1 warm drift
   creatorMyth: number; // how developed creator legends are 0..100
   // resident layer (added in v2; older saves are migrated in place)
@@ -677,6 +681,7 @@ export function createWorld(name: string, seed: string, population: number, civC
     ruins: [], creatures: [], discoveries: [],
     offlineEnabled: true, lastSeenAt: Date.now(), briefing: null,
     lastAdvancedAt: Date.now(), lastAutoAt: null, lastAutoSeasons: 0, lastAutoLabel: null,
+    lastAdvanceToken: null,
     nextId: 1, climate: 0, creatorMyth: 4,
     residents: [], tribes: [], nodes: [], deadResidents: [], seasonCount: 0,
     figures: [], socialVersion: 0,

@@ -13,7 +13,12 @@ import {
 // A single catch-up is capped at 60 years so a long absence stays readable
 // (and bounded in compute); the watermark then jumps to now.
 const AUTO_SEASON_MS = 2.5 * 60 * 1000; // 1 year per 10 real minutes
-const AUTO_MAX_SEASONS = 240; // 60 years
+const AUTO_MAX_SEASONS = 240; // 60 years per catch-up, however long the absence
+// One action never simulates more than this many seasons (5 years): a long
+// absence or a +100年 click is split into bounded chunks the client (or the
+// next background run) continues, so no single request runs long enough to
+// be rejected as "busy" while holding the world lock.
+const CHUNK_MAX_SEASONS = 20;
 const REV_CONFLICT = "世界刚刚被后台演化推进，请重试";
 
 function fmtSeasons(seasons: number): string {
@@ -22,26 +27,46 @@ function fmtSeasons(seasons: number): string {
   return `${Number.isInteger(years) ? years : years.toFixed(1)}年`;
 }
 
-/** Advance the world for real time elapsed since the watermark.
- *  Returns seasons advanced (0 when paused or <15 minutes elapsed). */
-export function autoAdvance(state: WorldState, now: number, label: string): number {
+/** Seasons of real time still waiting to be caught up (0 when paused).
+ *  Capped at AUTO_MAX_SEASONS: absence beyond the cap is discarded, exactly
+ *  as the old single-shot catch-up discarded it. */
+export function autoRemaining(state: WorldState, now: number): number {
+  if (!state.offlineEnabled) return 0;
+  const elapsed = Math.floor((now - state.lastAdvancedAt) / AUTO_SEASON_MS);
+  return Math.max(0, Math.min(elapsed, AUTO_MAX_SEASONS));
+}
+
+/** Advance the world for real time elapsed since the watermark, at most
+ *  `chunkCap` seasons in this call. Any remainder stays behind the
+ *  watermark for the next chunk / background run, so chunking neither
+ *  loses nor repeats time. Returns seasons advanced. */
+export function autoAdvance(
+  state: WorldState, now: number, label: string,
+  chunkCap: number = CHUNK_MAX_SEASONS,
+): number {
   if (!state.offlineEnabled) {
     state.lastAdvancedAt = now; // paused time never accumulates
     return 0;
   }
   const elapsed = Math.floor((now - state.lastAdvancedAt) / AUTO_SEASON_MS);
   if (elapsed < 1) return 0;
-  const seasons = Math.min(elapsed, AUTO_MAX_SEASONS);
+  const seasons = Math.min(elapsed, AUTO_MAX_SEASONS, chunkCap);
   const fromYear = state.year;
   advanceSeasons(state, seasons);
-  state.lastAdvancedAt = seasons < elapsed
-    ? now
-    : state.lastAdvancedAt + seasons * AUTO_SEASON_MS;
+  // Move the watermark past what was simulated; if the absence exceeded
+  // the 60-year cap, also jump it to (now - cap) so the excess is dropped
+  // once, up front, instead of being re-offered to every later chunk.
+  state.lastAdvancedAt = Math.max(
+    state.lastAdvancedAt + seasons * AUTO_SEASON_MS,
+    now - (AUTO_MAX_SEASONS - seasons) * AUTO_SEASON_MS,
+  );
+  if (seasons >= elapsed) state.lastAdvancedAt = Math.min(state.lastAdvancedAt, now);
   state.lastAutoAt = now;
   state.lastAutoSeasons = seasons;
   state.lastAutoLabel = label;
+  const remaining = autoRemaining(state, now);
   state.briefing = briefingFrom(state, fromYear,
-    `${label}（自动推进${fmtSeasons(seasons)}${seasons < elapsed ? `，已达单次补算上限${AUTO_MAX_SEASONS / 4}年` : ""}）`);
+    `${label}（自动推进${fmtSeasons(seasons)}${elapsed > AUTO_MAX_SEASONS ? `，已达单次补算上限${AUTO_MAX_SEASONS / 4}年` : ""}${remaining > 0 ? `，还剩约${fmtSeasons(remaining)}正在继续补算` : ""}）`);
   return seasons;
 }
 
@@ -53,6 +78,16 @@ function markPresent(state: WorldState) {
   state.lastAdvancedAt = now;
 }
 
+/** Manual play/intervention while offline time is still waiting to be
+ *  caught up must not erase that backlog: only reset the watermark when
+ *  it is already current (<1 season behind). The backlog stays for the
+ *  catch-up chunks / background job to simulate on top. */
+function markPresentPreservingBacklog(state: WorldState) {
+  const now = Date.now();
+  state.lastSeenAt = now;
+  if (now - state.lastAdvancedAt < AUTO_SEASON_MS) state.lastAdvancedAt = now;
+}
+
 const autoResponse = z.object({
   advanced: z.boolean(), seasons: z.number(), years: z.number(),
   year: z.number(), briefing: z.string().nullable(),
@@ -60,21 +95,27 @@ const autoResponse = z.object({
 type AutoResponse = z.infer<typeof autoResponse>;
 
 async function runAutoEvolution(ctx: Ctx, label: string): Promise<AutoResponse> {
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 5; attempt++) {
     const { active } = await loadActive(ctx);
     const state = parseState(active);
     const seasons = autoAdvance(state, Date.now(), label);
+    if (seasons === 0) {
+      // Nothing to simulate (paused, or <1 season elapsed): do not rewrite
+      // the multi-MB save or invalidate open clients. Paused time still
+      // never accumulates — setOffline resets the watermark on re-enable.
+      return { advanced: false, seasons: 0, years: 0, year: state.year, briefing: null };
+    }
     try {
       await saveState(ctx, active.id, state, active.rev);
     } catch (e) {
       // another writer advanced first; the shared watermark means a
       // reload simply finds less (or no) time left to simulate
-      if (attempt === 0 && e instanceof Error && e.message === REV_CONFLICT) continue;
+      if (e instanceof Error && e.message === REV_CONFLICT) continue;
       throw e;
     }
     return {
-      advanced: seasons > 0, seasons, years: seasons / 4,
-      year: state.year, briefing: seasons > 0 ? state.briefing : null,
+      advanced: true, seasons, years: seasons / 4,
+      year: state.year, briefing: state.briefing,
     };
   }
   throw new Error(REV_CONFLICT);
@@ -134,10 +175,14 @@ async function buildResponse(ctx: Ctx, notice: string | null = null): Promise<St
   };
 }
 
-function parseState(active: { state: string }): WorldState {
+function parseStateInfo(active: { state: string }): { state: WorldState; migrated: boolean } {
   const state = JSON.parse(active.state) as WorldState;
-  ensureResidentLayer(state); // old saves gain tribes/residents in place
-  return state;
+  const migrated = ensureResidentLayer(state); // old saves gain layers in place
+  return { state, migrated };
+}
+
+function parseState(active: { state: string }): WorldState {
+  return parseStateInfo(active).state;
 }
 
 // Serialize every mutating action in this process: background
@@ -181,6 +226,7 @@ async function flushArchive(
 
 async function saveState(
   ctx: Ctx, worldId: number, state: WorldState, expectedRev?: number,
+  opts?: { invalidate?: boolean },
 ) {
   const db = ctx.db<typeof schema>();
   const pending = state.pendingArchive ?? [];
@@ -200,7 +246,11 @@ async function saveState(
     throw new Error(REV_CONFLICT);
   }
   await flushArchive(ctx, worldId, branchId, pending);
-  ctx.invalidateQueries();
+  // Intermediate chunks of a longer advance skip invalidation: open clients
+  // would otherwise refetch the whole multi-MB world after every chunk and
+  // queue behind the very advance they are watching. The final chunk (and
+  // every ordinary mutation) still invalidates.
+  if (opts?.invalidate !== false) ctx.invalidateQueries();
 }
 
 const RawActions = {
@@ -209,20 +259,36 @@ const RawActions = {
     request: z.object({}),
     response: stateResponse,
     async handler(ctx): Promise<StateResponse> {
-      const { active } = await loadActive(ctx);
-      const state = parseState(active);
-      const now = Date.now();
-      const awayMin = Math.max(0, Math.round((now - state.lastAdvancedAt) / 60000));
-      const awayText = awayMin >= 2880 ? `约${Math.round(awayMin / 1440)}天`
-        : awayMin >= 120 ? `约${Math.round(awayMin / 60)}小时`
-        : `约${awayMin}分钟`;
-      // Reopen catch-up from the shared watermark: even a 15-minute
-      // absence visibly moves the world by one season. The briefing
-      // banner in the UI shows the result, so no duplicate notice.
-      autoAdvance(state, now, `离线演化简报（你离开了${awayText}）`);
-      state.lastSeenAt = now;
-      await saveState(ctx, active.id, state, active.rev);
-      return buildResponse(ctx);
+      // Read-mostly: only persist when this open actually simulated time
+      // (first catch-up chunk) or migrated an old save. The old behaviour
+      // rewrote the whole save and invalidated queries on every load,
+      // which made the client refetch getState, which saved and
+      // invalidated again — a self-sustaining request loop that kept the
+      // world lock busy and surfaced as "The app is busy right now".
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const { active } = await loadActive(ctx);
+        const { state, migrated } = parseStateInfo(active);
+        const now = Date.now();
+        const awayMin = Math.max(0, Math.round((now - state.lastAdvancedAt) / 60000));
+        const awayText = awayMin >= 2880 ? `约${Math.round(awayMin / 1440)}天`
+          : awayMin >= 120 ? `约${Math.round(awayMin / 60)}小时`
+          : `约${awayMin}分钟`;
+        // Reopen catch-up from the shared watermark, one bounded chunk;
+        // the client continues with catchUpChunk while time remains.
+        const seasons = autoAdvance(state, now, `离线演化简报（你离开了${awayText}）`);
+        if (seasons === 0 && !migrated) return buildResponse(ctx);
+        state.lastSeenAt = now;
+        try {
+          await saveState(ctx, active.id, state, active.rev);
+        } catch (e) {
+          // Background evolution won the race; reload and re-read (the
+          // watermark it advanced means nothing is simulated twice).
+          if (e instanceof Error && e.message === REV_CONFLICT) continue;
+          throw e;
+        }
+        return buildResponse(ctx);
+      }
+      throw new Error(REV_CONFLICT);
     },
   }),
 
@@ -234,7 +300,7 @@ const RawActions = {
       const { active } = await loadActive(ctx);
       const state = parseState(active);
       advance(state, args.years);
-      markPresent(state);
+      markPresentPreservingBacklog(state);
       await saveState(ctx, active.id, state, active.rev);
       return buildResponse(ctx);
     },
@@ -248,9 +314,95 @@ const RawActions = {
       const { active } = await loadActive(ctx);
       const state = parseState(active);
       advanceSeasons(state, args.seasons);
-      markPresent(state);
+      markPresentPreservingBacklog(state);
       await saveState(ctx, active.id, state, active.rev);
       return buildResponse(ctx);
+    },
+  }),
+
+  advanceChunk: defineAction({
+    description: "分片推进世界（每片最多20季/5年）：长推进由客户端连续调用并显示进度；token幂等，繁忙或超时后用同一token重试不会重复推进；与后台自动演化并发时自动排队重试，不丢推进、不覆盖存档。",
+    request: z.object({
+      worldId: z.number().int(),
+      seasons: z.number().int().min(1).max(CHUNK_MAX_SEASONS),
+      token: z.string().trim().min(8).max(80),
+      final: z.boolean().default(false),
+    }),
+    response: z.object({
+      year: z.number(), season: z.number(), pop: z.number(),
+      applied: z.boolean(), duplicate: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const { active } = await loadActive(ctx);
+        if (active.id !== args.worldId) {
+          throw new Error("世界已切换，本次推进已停止，已推进的部分已保存。");
+        }
+        const state = parseState(active);
+        if (state.lastAdvanceToken === args.token) {
+          // This chunk already committed (its response was lost to a
+          // busy/timeout): report success without simulating it again.
+          return {
+            year: state.year, season: state.season, pop: totalPop(state),
+            applied: false, duplicate: true,
+          };
+        }
+        advanceSeasons(state, args.seasons);
+        state.lastAdvanceToken = args.token;
+        markPresentPreservingBacklog(state);
+        try {
+          await saveState(ctx, active.id, state, active.rev,
+            { invalidate: args.final });
+        } catch (e) {
+          // A background/manual writer committed first: reload — if it was
+          // this very chunk the token check above dedupes, otherwise the
+          // chunk is applied on top of the newer save, never over it.
+          if (e instanceof Error && e.message === REV_CONFLICT) continue;
+          throw e;
+        }
+        return {
+          year: state.year, season: state.season, pop: totalPop(state),
+          applied: true, duplicate: false,
+        };
+      }
+      throw new Error(REV_CONFLICT);
+    },
+  }),
+
+  catchUpChunk: defineAction({
+    description: "继续补算离线/后台演化一小片（最多20季/5年）：按共享水位线推进，重复调用不会重复计算同一段时间；返回还剩多少季待补算，客户端循环调用直至补完。",
+    request: z.object({ final: z.boolean().default(false) }),
+    response: z.object({
+      advancedSeasons: z.number(), remainingSeasons: z.number(),
+      year: z.number(), season: z.number(), briefing: z.string().nullable(),
+    }),
+    async handler(ctx, args) {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const { active } = await loadActive(ctx);
+        const state = parseState(active);
+        const now = Date.now();
+        const seasons = autoAdvance(state, now, "离线演化简报（你不在时世界继续生长）");
+        const remaining = autoRemaining(state, now);
+        if (seasons === 0) {
+          return {
+            advancedSeasons: 0, remainingSeasons: remaining,
+            year: state.year, season: state.season, briefing: state.briefing,
+          };
+        }
+        state.lastSeenAt = now;
+        try {
+          await saveState(ctx, active.id, state, active.rev,
+            { invalidate: args.final || remaining === 0 });
+        } catch (e) {
+          if (e instanceof Error && e.message === REV_CONFLICT) continue;
+          throw e;
+        }
+        return {
+          advancedSeasons: seasons, remainingSeasons: remaining,
+          year: state.year, season: state.season, briefing: state.briefing,
+        };
+      }
+      throw new Error(REV_CONFLICT);
     },
   }),
 
@@ -268,7 +420,7 @@ const RawActions = {
       const { active } = await loadActive(ctx);
       const state = parseState(active);
       const text = godAction(state, args.kind as GodKind, args.civId, args.x, args.y);
-      markPresent(state);
+      markPresentPreservingBacklog(state);
       await saveState(ctx, active.id, state, active.rev);
       return buildResponse(ctx, text);
     },
@@ -313,11 +465,15 @@ const RawActions = {
       ctx.invalidateQueries();
       const { active } = await loadActive(ctx);
       if (active.id === args.worldId) {
-        const state = parseState(active);
+        // First catch-up chunk only; the client continues via
+        // catchUpChunk while the watermark still lags.
+        const { state, migrated } = parseStateInfo(active);
         const now = Date.now();
-        autoAdvance(state, now, "离线演化简报（这个世界在你不在时继续生长）");
-        state.lastSeenAt = now;
-        await saveState(ctx, active.id, state, active.rev);
+        const seasons = autoAdvance(state, now, "离线演化简报（这个世界在你不在时继续生长）");
+        if (seasons > 0 || migrated) {
+          state.lastSeenAt = now;
+          await saveState(ctx, active.id, state, active.rev);
+        }
       }
       return buildResponse(ctx);
     },
@@ -516,7 +672,7 @@ const RawActions = {
   }),
 
   autoEvolution: defineAction({
-    description: "每10分钟后台自动演化：按真实流逝时间比例推进世界（每2.5分钟1季、每10分钟约1年，单次最多补算60年）并记录简报；用户暂停离线演化时不推进；与每日演化共用同一水位线，不重复推进同一段时间。",
+    description: "每10分钟后台自动演化：按真实流逝时间比例推进世界（每2.5分钟1季、每10分钟约1年，每次最多推进5年、积压由后续运行或打开页面时分片补完，单次补算上限60年）并记录简报；用户暂停离线演化时不推进；与每日演化共用同一水位线，不重复推进同一段时间；无可推进时不写存档。",
     request: z.object({}),
     response: autoResponse,
     async handler(ctx): Promise<AutoResponse> {
