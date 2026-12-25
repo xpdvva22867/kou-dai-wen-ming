@@ -94,11 +94,56 @@ const autoResponse = z.object({
 });
 type AutoResponse = z.infer<typeof autoResponse>;
 
+type AdvanceJob = NonNullable<WorldState["advanceJob"]>;
+
+const jobOut = z.object({
+  id: z.string(), totalSeasons: z.number(), doneSeasons: z.number(),
+  remainingSeasons: z.number(),
+  status: z.enum(["running", "done", "cancelled"]),
+  startedYear: z.number(), year: z.number(), season: z.number(),
+});
+type JobOut = z.infer<typeof jobOut>;
+
+function jobView(state: WorldState, job: AdvanceJob): JobOut {
+  return {
+    id: job.id, totalSeasons: job.totalSeasons, doneSeasons: job.doneSeasons,
+    remainingSeasons: Math.max(0, job.totalSeasons - job.doneSeasons),
+    status: job.status, startedYear: job.startedYear,
+    year: state.year, season: state.season,
+  };
+}
+
+/** Apply one bounded chunk of the persisted manual-advance job. The
+ *  chunk is capped by the job's remaining seasons on the server, so
+ *  concurrent drivers (page loop + background job) can never overshoot
+ *  the requested total; the token makes a retried chunk a no-op. */
+function applyJobChunk(
+  state: WorldState, maxSeasons: number, token: string | null,
+): { applied: number; duplicate: boolean } {
+  const job = state.advanceJob;
+  if (!job || job.status !== "running") return { applied: 0, duplicate: false };
+  if (token != null && job.lastToken === token) return { applied: 0, duplicate: true };
+  const n = Math.min(maxSeasons, job.totalSeasons - job.doneSeasons);
+  if (n <= 0) { job.status = "done"; return { applied: 0, duplicate: false }; }
+  advanceSeasons(state, n);
+  job.doneSeasons += n;
+  if (token != null) job.lastToken = token;
+  if (job.doneSeasons >= job.totalSeasons) job.status = "done";
+  markPresentPreservingBacklog(state);
+  return { applied: n, duplicate: false };
+}
+
 async function runAutoEvolution(ctx: Ctx, label: string): Promise<AutoResponse> {
   for (let attempt = 0; attempt < 5; attempt++) {
     const { active } = await loadActive(ctx);
     const state = parseState(active);
-    const seasons = autoAdvance(state, Date.now(), label);
+    // A persisted manual-advance job (+100年…) keeps progressing in the
+    // background even if the page was refreshed or closed mid-wait.
+    const jobSeasons = applyJobChunk(state, CHUNK_MAX_SEASONS,
+      `bg-${Date.now().toString(36)}-${attempt}`).applied;
+    const jobStillRunning = state.advanceJob?.status === "running";
+    const autoSeasons = autoAdvance(state, Date.now(), label);
+    const seasons = jobSeasons + autoSeasons;
     if (seasons === 0) {
       // Nothing to simulate (paused, or <1 season elapsed): do not rewrite
       // the multi-MB save or invalidate open clients. Paused time still
@@ -106,7 +151,13 @@ async function runAutoEvolution(ctx: Ctx, label: string): Promise<AutoResponse> 
       return { advanced: false, seasons: 0, years: 0, year: state.year, briefing: null };
     }
     try {
-      await saveState(ctx, active.id, state, active.rev);
+      // While a manual job is still running, do not invalidate open
+      // clients: the invalidation refetched the whole world and looked
+      // like a page refresh mid-advance. The page loop refreshes itself
+      // when the job completes; a background completion invalidates so
+      // an open page shows the finished notice.
+      await saveState(ctx, active.id, state, active.rev,
+        { invalidate: !jobStillRunning });
     } catch (e) {
       // another writer advanced first; the shared watermark means a
       // reload simply finds less (or no) time left to simulate
@@ -275,7 +326,11 @@ const RawActions = {
           : `约${awayMin}分钟`;
         // Reopen catch-up from the shared watermark, one bounded chunk;
         // the client continues with catchUpChunk while time remains.
-        const seasons = autoAdvance(state, now, `离线演化简报（你离开了${awayText}）`);
+        // While a persisted manual-advance job is running, leave the
+        // backlog untouched: the page resumes the job first, then
+        // catch-up runs — interleaving them refreshed the page mid-wait.
+        const seasons = state.advanceJob?.status === "running" ? 0
+          : autoAdvance(state, now, `离线演化简报（你离开了${awayText}）`);
         if (seasons === 0 && !migrated) return buildResponse(ctx);
         state.lastSeenAt = now;
         try {
@@ -369,6 +424,139 @@ const RawActions = {
     },
   }),
 
+  startAdvance: defineAction({
+    description: "开始（或追加）一个持久化的手动推进任务（+1季/+10年/+100年）：总季数与已推进季数落库保存，页面刷新、退出重进后自动续跑到满额；已有任务运行时追加到同一任务，不重复不丢失。",
+    request: z.object({
+      worldId: z.number().int(),
+      seasons: z.number().int().min(1).max(4000),
+    }),
+    response: z.object({ job: jobOut }),
+    async handler(ctx, args) {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const { active } = await loadActive(ctx);
+        if (active.id !== args.worldId) {
+          throw new Error("世界已切换，本次推进已停止，已推进的部分已保存。");
+        }
+        const state = parseState(active);
+        const existing = state.advanceJob;
+        let job: AdvanceJob;
+        if (existing?.status === "running") {
+          existing.totalSeasons += args.seasons;
+          job = existing;
+        } else {
+          job = {
+            id: `job-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
+            totalSeasons: args.seasons, doneSeasons: 0,
+            status: "running", lastToken: null, startedYear: state.year,
+          };
+          state.advanceJob = job;
+        }
+        markPresentPreservingBacklog(state);
+        try {
+          await saveState(ctx, active.id, state, active.rev, { invalidate: false });
+        } catch (e) {
+          if (e instanceof Error && e.message === REV_CONFLICT) continue;
+          throw e;
+        }
+        return { job: jobView(state, job) };
+      }
+      throw new Error(REV_CONFLICT);
+    },
+  }),
+
+  advanceJobChunk: defineAction({
+    description: "推进持久化任务一小片（最多20季/5年）：服务端按任务剩余季数封顶，token幂等，刷新或繁忙重试不会重复推进也不会超过目标总季数；任务完成时返回status=done。",
+    request: z.object({
+      jobId: z.string().trim().min(4).max(80),
+      seasons: z.number().int().min(1).max(CHUNK_MAX_SEASONS),
+      token: z.string().trim().min(8).max(80),
+    }),
+    response: z.object({
+      job: jobOut.nullable(), appliedSeasons: z.number(), duplicate: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const { active } = await loadActive(ctx);
+        const state = parseState(active);
+        const job = state.advanceJob;
+        if (!job || job.id !== args.jobId) {
+          // Job was cancelled/replaced or belongs to another world:
+          // report current truth instead of advancing anything.
+          return {
+            job: job ? jobView(state, job) : null,
+            appliedSeasons: 0, duplicate: false,
+          };
+        }
+        if (job.status !== "running") {
+          return { job: jobView(state, job), appliedSeasons: 0, duplicate: false };
+        }
+        const { applied, duplicate } = applyJobChunk(state, args.seasons, args.token);
+        if (applied === 0) {
+          return { job: jobView(state, job), appliedSeasons: 0, duplicate };
+        }
+        try {
+          await saveState(ctx, active.id, state, active.rev,
+            { invalidate: state.advanceJob?.status === "done" });
+        } catch (e) {
+          if (e instanceof Error && e.message === REV_CONFLICT) continue;
+          throw e;
+        }
+        return { job: jobView(state, job), appliedSeasons: applied, duplicate: false };
+      }
+      throw new Error(REV_CONFLICT);
+    },
+  }),
+
+  cancelAdvance: defineAction({
+    description: "取消正在运行的持久化推进任务：已推进的部分保留，剩余季数放弃，刷新页面不会让它复活。",
+    request: z.object({ jobId: z.string().trim().min(4).max(80) }),
+    response: z.object({ job: jobOut.nullable() }),
+    async handler(ctx, args) {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const { active } = await loadActive(ctx);
+        const state = parseState(active);
+        const job = state.advanceJob;
+        if (!job || job.id !== args.jobId || job.status !== "running") {
+          return { job: job ? jobView(state, job) : null };
+        }
+        job.status = "cancelled";
+        try {
+          await saveState(ctx, active.id, state, active.rev, { invalidate: false });
+        } catch (e) {
+          if (e instanceof Error && e.message === REV_CONFLICT) continue;
+          throw e;
+        }
+        return { job: jobView(state, job) };
+      }
+      throw new Error(REV_CONFLICT);
+    },
+  }),
+
+  ackAdvance: defineAction({
+    description: "确认已看到推进任务的完成/取消提示并清除任务记录。",
+    request: z.object({ jobId: z.string().trim().min(4).max(80) }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const { active } = await loadActive(ctx);
+        const state = parseState(active);
+        const job = state.advanceJob;
+        if (!job || job.id !== args.jobId || job.status === "running") {
+          return { ok: false };
+        }
+        state.advanceJob = null;
+        try {
+          await saveState(ctx, active.id, state, active.rev, { invalidate: false });
+        } catch (e) {
+          if (e instanceof Error && e.message === REV_CONFLICT) continue;
+          throw e;
+        }
+        return { ok: true };
+      }
+      throw new Error(REV_CONFLICT);
+    },
+  }),
+
   catchUpChunk: defineAction({
     description: "继续补算离线/后台演化一小片（最多20季/5年）：按共享水位线推进，重复调用不会重复计算同一段时间；返回还剩多少季待补算，客户端循环调用直至补完。",
     request: z.object({ final: z.boolean().default(false) }),
@@ -381,7 +569,9 @@ const RawActions = {
         const { active } = await loadActive(ctx);
         const state = parseState(active);
         const now = Date.now();
-        const seasons = autoAdvance(state, now, "离线演化简报（你不在时世界继续生长）");
+        // Manual-advance job first; catch-up resumes after it completes.
+        const seasons = state.advanceJob?.status === "running" ? 0
+          : autoAdvance(state, now, "离线演化简报（你不在时世界继续生长）");
         const remaining = autoRemaining(state, now);
         if (seasons === 0) {
           return {
@@ -469,7 +659,8 @@ const RawActions = {
         // catchUpChunk while the watermark still lags.
         const { state, migrated } = parseStateInfo(active);
         const now = Date.now();
-        const seasons = autoAdvance(state, now, "离线演化简报（这个世界在你不在时继续生长）");
+        const seasons = state.advanceJob?.status === "running" ? 0
+          : autoAdvance(state, now, "离线演化简报（这个世界在你不在时继续生长）");
         if (seasons > 0 || migrated) {
           state.lastSeenAt = now;
           await saveState(ctx, active.id, state, active.rev);
@@ -540,6 +731,7 @@ const RawActions = {
         parentBranchId: parentBranch, forkYear: snap.year,
       }).onConflictDoNothing();
       state.branchId = newBranch;
+      state.advanceJob = null; // a job from the abandoned future must not run here
       markPresent(state); // restored past is not re-simulated as absence
       await saveState(ctx, active.id, state, active.rev);
       return buildResponse(ctx, `已回溯到快照「${snap.name}」（${snap.year}年），历史自此分叉，旧未来已归档封存。`);

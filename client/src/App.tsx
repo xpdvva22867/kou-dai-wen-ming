@@ -148,13 +148,17 @@ export function App() {
   const onError = (e: unknown) => setNotice(friendlyError(e));
 
   const [progress, setProgress] = useState<
-    { done: number; total: number; retrying: boolean } | null>(null);
+    { jobId: string; done: number; total: number; year: number; retrying: boolean } | null>(null);
   const [catchingUp, setCatchingUp] = useState<
     { remaining: number; retrying: boolean } | null>(null);
-  const [pendingResume, setPendingResume] = useState<
-    { seasons: number; worldId: number } | null>(null);
-  const [queuedAdvance, setQueuedAdvance] = useState<
-    { seasons: number; worldId: number } | null>(null);
+  // Which persisted advance job this page is currently driving, when a
+  // loop last gave up (so auto-resume does not hammer a busy backend),
+  // and which finished job already showed its completion notice.
+  const jobLoopRef = useRef<string | null>(null);
+  const jobFailedRef = useRef<{ jobId: string; at: number } | null>(null);
+  const jobAckedRef = useRef<string | null>(null);
+  const startingRef = useRef(false);
+  const [resumeTick, setResumeTick] = useState(0);
 
   const refreshState = useCallback(async (): Promise<boolean> => {
     const data = await callWithRetry(() => api.getState({})).catch(() => null);
@@ -163,77 +167,159 @@ export function App() {
     return true;
   }, [onData]);
 
-  /** Advance in bounded, idempotent chunks (~1.5s each, size adapts to how
-   *  heavy this world is) instead of one +100年 request that holds the
-   *  world lock until the platform calls it busy. Busy chunks queue and
-   *  retry with the same token, so time is never lost or doubled. */
-  const runAdvance = useCallback(async (v: { seasons: number; worldId: number }) => {
-    const total = v.seasons;
-    const opId = `adv-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-    setPendingResume(null);
-    setNotice(null);
-    let done = 0;
-    let chunk = Math.min(4, total);
-    setProgress({ done, total, retrying: false });
+  /** Drive a persisted advance job in bounded, idempotent chunks
+   *  (~1.5s each, size adapts to how heavy this world is). The job's
+   *  total/done seasons live in the save, so if the page refreshes,
+   *  remounts or the creator leaves and returns, the resume effect
+   *  below picks the same job up and runs it to the full total; the
+   *  background evolution job also chunks it meanwhile. Busy chunks
+   *  queue and retry with the same token — never lost, never doubled,
+   *  never past the target. */
+  const runJobLoop = useCallback(async (v: { jobId: string; done: number; total: number; year: number }) => {
+    if (jobLoopRef.current === v.jobId) return;
+    jobLoopRef.current = v.jobId;
+    let done = v.done;
+    let total = v.total;
+    let year = v.year;
+    let chunk = Math.min(4, Math.max(1, total - done));
+    setProgress({ jobId: v.jobId, done, total, year, retrying: false });
     try {
-      while (done < total) {
-        const n = Math.min(chunk, total - done);
+      for (;;) {
+        const n = Math.min(chunk, Math.max(1, total - done));
         const started = Date.now();
-        await callWithRetry(
-          () => api.advanceChunk({
-            worldId: v.worldId, seasons: n,
-            token: `${opId}-${done}`, final: done + n >= total,
+        const res = await callWithRetry(
+          () => api.advanceJobChunk({
+            jobId: v.jobId, seasons: n, token: `${v.jobId}-${done}`,
           }),
-          (retrying) => setProgress({ done, total, retrying }),
+          (retrying) => setProgress({ jobId: v.jobId, done, total, year, retrying }),
         );
-        done += n;
-        setProgress({ done, total, retrying: false });
+        const job = res.job;
+        if (!job || job.id !== v.jobId) break; // world switched / job replaced
+        done = job.doneSeasons;
+        total = job.totalSeasons;
+        year = job.year;
+        setProgress({ jobId: v.jobId, done, total, year, retrying: false });
+        if (job.status === "done") {
+          jobAckedRef.current = v.jobId;
+          if (total >= 40) {
+            setNotice(`推进完成：已推进 ${fmtSeasons(total)}，当前 ${year} 年。`);
+          }
+          await api.ackAdvance({ jobId: v.jobId }).catch(() => null);
+          break;
+        }
+        if (job.status === "cancelled") {
+          jobAckedRef.current = v.jobId;
+          setNotice(`已取消推进：已推进 ${fmtSeasons(done)}/${fmtSeasons(total)}，剩余部分放弃。`);
+          await api.ackAdvance({ jobId: v.jobId }).catch(() => null);
+          break;
+        }
         const duration = Math.max(1, Date.now() - started);
-        const ideal = Math.round((n * 1500) / duration);
+        const ideal = Math.round((Math.max(1, res.appliedSeasons) * 1500) / duration);
         chunk = Math.max(1, Math.min(20, n * 2, Math.max(1, ideal)));
       }
     } catch (e) {
-      setProgress(null);
+      // The job itself is persisted; only this page's loop gave up.
+      // Auto-resume waits a bit, and the 继续推进 button stays available.
+      jobFailedRef.current = { jobId: v.jobId, at: Date.now() };
       setPlaying(false);
-      await refreshState();
-      const remaining = total - done;
-      if (remaining > 0 && !/世界已切换/.test(e instanceof Error ? e.message : "")) {
-        setPendingResume({ seasons: remaining, worldId: v.worldId });
-        setNotice(`推进到 ${fmtSeasons(done)}/${fmtSeasons(total)} 时后台正忙，已推进的部分已保存，可继续推进剩余 ${fmtSeasons(remaining)}。`);
-      } else {
-        setNotice(friendlyError(e));
+      setNotice(`推进暂时中断（已推进 ${fmtSeasons(done)}/${fmtSeasons(total)} 并已保存），稍后会自动继续，或点「继续推进」。${friendlyError(e)}`);
+    } finally {
+      jobLoopRef.current = null;
+      setProgress(null);
+      suppressRefetch();
+      if (!(await refreshState())) {
+        void qc.invalidateQueries({ queryKey: ["state"] });
       }
-      return;
-    }
-    setProgress(null);
-    suppressRefetch();
-    if (!(await refreshState())) {
-      setNotice("推进已保存，页面刷新稍后会自动同步。");
-      void qc.invalidateQueries({ queryKey: ["state"] });
     }
   }, [qc, refreshState, suppressRefetch]);
-  const advanceMut = useMutation({ mutationFn: runAdvance, onError });
-  const startAdvance = (seasons: number) => {
-    if (!query.data || advanceMut.isPending) return;
-    // Clicking during offline catch-up queues behind it instead of
-    // colliding with it (or being swallowed by a disabled button).
-    if (catchingUp) {
-      const worldId = query.data.world.id;
-      // Accumulate every click: +1季 then +10年 queues both, none is lost.
-      setQueuedAdvance((prev) => prev && prev.worldId === worldId
-        ? { seasons: prev.seasons + seasons, worldId }
-        : { seasons, worldId });
-      return;
+  const advanceMut = useMutation({ mutationFn: runJobLoop, onError });
+
+  /** Persist the job first, then drive it. Clicking during offline
+   *  catch-up still persists immediately (queued behind catch-up in
+   *  the save, not in page memory), and the resume effect starts the
+   *  loop once catch-up finishes. */
+  const startAdvance = useCallback(async (seasons: number) => {
+    if (!query.data || startingRef.current) return;
+    startingRef.current = true;
+    try {
+      const { job } = await callWithRetry(() => api.startAdvance({
+        worldId: query.data.world.id, seasons,
+      }));
+      setNotice(null);
+      if (jobLoopRef.current === job.id) {
+        // Already driving this job; appended seasons show up in the
+        // next chunk response.
+        setProgress((p) => p && p.jobId === job.id
+          ? { ...p, total: job.totalSeasons } : p);
+        return;
+      }
+      setProgress({
+        jobId: job.id, done: job.doneSeasons, total: job.totalSeasons,
+        year: job.year, retrying: false,
+      });
+      if (!catchingUp) {
+        advanceMut.mutate({
+          jobId: job.id, done: job.doneSeasons,
+          total: job.totalSeasons, year: job.year,
+        });
+      }
+    } catch (e) {
+      setNotice(friendlyError(e));
+    } finally {
+      startingRef.current = false;
     }
-    advanceMut.mutate({ seasons, worldId: query.data.world.id });
-  };
-  useEffect(() => {
-    if (catchingUp || !queuedAdvance || advanceMut.isPending) return;
-    const queued = queuedAdvance;
-    setQueuedAdvance(null);
-    advanceMut.mutate(queued);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [catchingUp, queuedAdvance, advanceMut.isPending]);
+  }, [query.data, catchingUp]);
+
+  const cancelAdvance = useCallback(async (jobId: string) => {
+    try {
+      await callWithRetry(() => api.cancelAdvance({ jobId }));
+      if (jobLoopRef.current !== jobId) {
+        // No loop running in this page to report it; do it here.
+        jobAckedRef.current = jobId;
+        setProgress(null);
+        setNotice("已取消推进，已推进的部分已保存。");
+        await api.ackAdvance({ jobId }).catch(() => null);
+        await refreshState();
+      }
+      // Otherwise the loop sees status=cancelled on its next chunk.
+    } catch (e) {
+      setNotice(friendlyError(e));
+    }
+  }, [refreshState]);
+
+  // Resume a persisted job after refresh / remount / reopening, and
+  // surface completion if the background job finished it while away.
+  const savedJob = state?.advanceJob ?? null;
+  useEffect(() => {
+    if (!savedJob || catchingUp || advanceMut.isPending) return;
+    if (savedJob.status === "running") {
+      if (jobLoopRef.current === savedJob.id) return;
+      const failed = jobFailedRef.current;
+      if (failed?.jobId === savedJob.id && Date.now() - failed.at < 30000) {
+        // Re-check when the cooldown expires so the job really does
+        // resume on its own, as the notice promises.
+        const id = setTimeout(
+          () => setResumeTick((t) => t + 1),
+          30000 - (Date.now() - failed.at) + 500,
+        );
+        return () => clearTimeout(id);
+      }
+      advanceMut.mutate({
+        jobId: savedJob.id, done: savedJob.doneSeasons,
+        total: savedJob.totalSeasons, year: state?.year ?? savedJob.startedYear,
+      });
+    } else if (jobAckedRef.current !== savedJob.id) {
+      jobAckedRef.current = savedJob.id;
+      if (savedJob.status === "done" && savedJob.totalSeasons >= 40) {
+        setNotice(`推进完成：已推进 ${fmtSeasons(savedJob.totalSeasons)}，当前 ${state?.year} 年。`);
+      }
+      void api.ackAdvance({ jobId: savedJob.id })
+        .then(() => refreshState())
+        .catch(() => null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [savedJob?.id, savedJob?.status, catchingUp, advanceMut.isPending, resumeTick]);
 
   // Offline catch-up continues in chunks after the first one getState ran:
   // a long absence no longer simulates up to 60 years in a single request.
@@ -241,7 +327,8 @@ export function App() {
   const catchUpAttempted = useRef<string | null>(null);
   useEffect(() => {
     if (!query.data || !state?.offlineEnabled || catchUpRunning.current
-      || advanceMut.isPending) return;
+      || advanceMut.isPending
+      || state?.advanceJob?.status === "running") return;
     const remaining = Math.min(240,
       Math.floor((Date.now() - state.lastAdvancedAt) / 150000));
     if (remaining <= 0) return;
@@ -272,7 +359,7 @@ export function App() {
       }
     })();
   }, [query.data, state?.offlineEnabled, state?.lastAdvancedAt,
-    advanceMut.isPending, refreshState, suppressRefetch]);
+    state?.advanceJob?.status, advanceMut.isPending, refreshState, suppressRefetch]);
   const godMut = useMutation({
     mutationFn: (v: { kind: GodKind; civId: number | null; x: number | null; y: number | null }) => api.god(v),
     onSuccess: onData, onError,
@@ -281,13 +368,13 @@ export function App() {
     mutationFn: (v: { name: string; seed: string; population: number; civCount: number }) => api.newWorld(v),
     onSuccess: (d) => {
       onData(d); setTab("map"); setSelectedCivId(null); setTile(null);
-      setPendingResume(null); setQueuedAdvance(null); setPlaying(false);
+      setProgress(null); setPlaying(false);
     },
     onError,
   });
   const switchMut = useMutation({
     mutationFn: (worldId: number) => api.switchWorld({ worldId }),
-    onSuccess: (d) => { onData(d); setPendingResume(null); setQueuedAdvance(null); setPlaying(false); },
+    onSuccess: (d) => { onData(d); setProgress(null); setPlaying(false); },
     onError,
   });
   const deleteWorldMut = useMutation({ mutationFn: (worldId: number) => api.deleteWorld({ worldId }), onSuccess: onData, onError });
@@ -296,20 +383,24 @@ export function App() {
   const deleteSnapMut = useMutation({ mutationFn: (snapshotId: number) => api.deleteSnapshot({ snapshotId }), onSuccess: onData, onError });
   const offlineMut = useMutation({ mutationFn: (enabled: boolean) => api.setOffline({ enabled }), onSuccess: onData, onError });
 
-  const busy = advanceMut.isPending || godMut.isPending || catchingUp != null;
-  // Advance clicks during catch-up queue (see startAdvance), so those
-  // buttons stay enabled then; god interventions still wait.
-  const advanceDisabled = advanceMut.isPending || godMut.isPending;
+  const busy = advanceMut.isPending || godMut.isPending || catchingUp != null
+    || progress != null;
+  // Advance clicks during catch-up persist as a queued job (see
+  // startAdvance), so those buttons stay enabled then; while a job is
+  // already running they wait (cancel is offered instead), and god
+  // interventions still wait for the world lock to free up.
+  const advanceDisabled = godMut.isPending || (progress != null && !catchingUp);
   useEffect(() => {
     if (!playing) return;
     const id = setInterval(() => {
-      if (!advanceMut.isPending && !catchUpRunning.current && query.data) {
-        advanceMut.mutate({ seasons: speed, worldId: query.data.world.id });
+      if (!advanceMut.isPending && !catchUpRunning.current && !progress
+        && savedJob?.status !== "running" && query.data) {
+        void startAdvance(speed);
       }
     }, 1500);
     return () => clearInterval(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [playing, speed, advanceMut.isPending, query.data?.world.id]);
+  }, [playing, speed, advanceMut.isPending, progress, savedJob?.status, query.data?.world.id]);
 
   if (query.isPending || !state || !query.data) {
     return (
@@ -433,24 +524,46 @@ export function App() {
             </button>
           </div>
         </div>
-        {progress ? (
-          <p className="mt-1 text-xs text-[var(--teal)]" role="status">
-            世界演化中…已推进 {fmtSeasons(progress.done)}/{fmtSeasons(progress.total)}
-            {progress.retrying ? "，后台正忙，正在排队重试（不会重复推进）" : ""}
-          </p>
-        ) : catchingUp ? (
+        {catchingUp ? (
           <p className="mt-1 text-xs text-[var(--teal)]" role="status">
             正在补算离线演化，还剩约{fmtSeasons(catchingUp.remaining)}…
             {catchingUp.retrying ? "后台正忙，正在排队重试" : ""}
-            {queuedAdvance ? `已排队：补算后推进${fmtSeasons(queuedAdvance.seasons)}` : ""}
+            {progress ? `已排队：补算后推进${fmtSeasons(progress.total - progress.done)}（已保存，刷新也不会丢）` : ""}
           </p>
-        ) : pendingResume && !busy ? (
-          <p className="mt-1 flex items-center gap-2 text-xs text-[var(--teal)]" role="status">
-            上次推进还剩{fmtSeasons(pendingResume.seasons)}未完成，已推进的部分已保存。
-            <button type="button" aria-label={`继续推进剩余${fmtSeasons(pendingResume.seasons)}`}
-              onClick={() => advanceMut.mutate(pendingResume)}
+        ) : progress ? (
+          <p className="mt-1 flex flex-wrap items-center gap-2 text-xs text-[var(--teal)]" role="status">
+            <span>
+              世界演化中…已推进 {fmtSeasons(progress.done)}/{fmtSeasons(progress.total)}
+              （当前 {progress.year} 年，刷新或退出后会自动继续到满额）
+              {progress.retrying ? "，后台正忙，正在排队重试（不会重复推进）" : ""}
+            </span>
+            <button type="button" aria-label="取消本次推进"
+              onClick={() => void cancelAdvance(progress.jobId)}
+              className="rounded-full border border-[var(--border)] px-2.5 text-sm text-[var(--text)]">
+              取消推进
+            </button>
+          </p>
+        ) : savedJob?.status === "running" && !busy ? (
+          <p className="mt-1 flex flex-wrap items-center gap-2 text-xs text-[var(--teal)]" role="status">
+            <span>
+              推进任务进行中：已推进 {fmtSeasons(savedJob.doneSeasons)}/{fmtSeasons(savedJob.totalSeasons)}，
+              还剩 {fmtSeasons(savedJob.totalSeasons - savedJob.doneSeasons)}，会自动继续。
+            </span>
+            <button type="button" aria-label={`继续推进剩余${fmtSeasons(savedJob.totalSeasons - savedJob.doneSeasons)}`}
+              onClick={() => {
+                jobFailedRef.current = null;
+                advanceMut.mutate({
+                  jobId: savedJob.id, done: savedJob.doneSeasons,
+                  total: savedJob.totalSeasons, year: state.year,
+                });
+              }}
               className="rounded-full border border-[var(--border)] px-2.5 text-sm text-[var(--text)]">
               继续推进
+            </button>
+            <button type="button" aria-label="取消本次推进"
+              onClick={() => void cancelAdvance(savedJob.id)}
+              className="rounded-full border border-[var(--border)] px-2.5 text-sm text-[var(--text)]">
+              取消推进
             </button>
           </p>
         ) : busy ? (

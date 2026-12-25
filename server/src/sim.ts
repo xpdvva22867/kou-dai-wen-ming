@@ -417,6 +417,17 @@ export interface WorldState {
   // a chunk retried after a busy/timeout response is recognised and not
   // simulated twice (optional: old saves simply have none yet)
   lastAdvanceToken?: string | null;
+  // Persisted manual-advance job (+10年/+100年…): total/done seasons live
+  // in the save itself, so a page refresh, remount or leaving and
+  // returning never loses the remaining years — the client (or the
+  // background evolution job) resumes chunking until done reaches total.
+  // status "done" stays until the client acknowledges the completion
+  // notice; "cancelled" stays so a refresh cannot resurrect it.
+  advanceJob?: {
+    id: string; totalSeasons: number; doneSeasons: number;
+    status: "running" | "done" | "cancelled";
+    lastToken: string | null; startedYear: number;
+  } | null;
   nextId: number; climate: number; // -1 cold .. 1 warm drift
   creatorMyth: number; // how developed creator legends are 0..100
   // resident layer (added in v2; older saves are migrated in place)
@@ -681,7 +692,7 @@ export function createWorld(name: string, seed: string, population: number, civC
     ruins: [], creatures: [], discoveries: [],
     offlineEnabled: true, lastSeenAt: Date.now(), briefing: null,
     lastAdvancedAt: Date.now(), lastAutoAt: null, lastAutoSeasons: 0, lastAutoLabel: null,
-    lastAdvanceToken: null,
+    lastAdvanceToken: null, advanceJob: null,
     nextId: 1, climate: 0, creatorMyth: 4,
     residents: [], tribes: [], nodes: [], deadResidents: [], seasonCount: 0,
     figures: [], socialVersion: 0,
@@ -1104,6 +1115,7 @@ export function ensureAutoFields(s: WorldState): void {
   if (s.lastAutoAt === undefined) s.lastAutoAt = null;
   if (typeof s.lastAutoSeasons !== "number") s.lastAutoSeasons = 0;
   if (s.lastAutoLabel === undefined) s.lastAutoLabel = null;
+  if (s.advanceJob === undefined) s.advanceJob = null;
 }
 
 /** Callbacks the culture/academia/heritage modules use to reach core
