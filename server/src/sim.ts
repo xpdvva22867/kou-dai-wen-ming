@@ -2033,12 +2033,14 @@ function tickTribeSeason(s: WorldState, r: Rng, tribe: Tribe) {
         const candidates = members.filter((q) => q.id !== p.id && !q.spouseId &&
           q.sex !== p.sex && q.age >= 16 && q.age <= 48 && Math.abs(q.age - p.age) < 16 &&
           !p.parentIds.includes(q.id) && !q.parentIds.includes(p.id));
-        const partner = candidates.sort((a, b) => {
-          const fit = (q: Resident) => (p.bonds?.find((x) => x.id === q.id)?.v ?? 0) * 1.4 +
-            (100 - Math.abs((p.pers?.loyal ?? 50) - (q.pers?.loyal ?? 50))) * 0.3 +
-            wealthOf(q) * 0.35 + q.morale * 0.2 + r.range(0, 22);
-          return fit(b) - fit(a);
-        })[0];
+        // scores precomputed once: a comparator drawing RNG would
+        // consume a nondeterministic number of draws and break seeds
+        const fitScore = new Map(candidates.map((q) => [q.id,
+          (p.bonds?.find((x) => x.id === q.id)?.v ?? 0) * 1.4 +
+          (100 - Math.abs((p.pers?.loyal ?? 50) - (q.pers?.loyal ?? 50))) * 0.3 +
+          wealthOf(q) * 0.35 + q.morale * 0.2 + r.range(0, 22)]));
+        const partner = candidates.sort((a, b) =>
+          (fitScore.get(b.id) ?? 0) - (fitScore.get(a.id) ?? 0))[0];
         if (partner) {
           p.spouseId = partner.id; partner.spouseId = p.id;
           setBond(s, p, partner, "love", 46, `${s.year}年结为伴侣`);

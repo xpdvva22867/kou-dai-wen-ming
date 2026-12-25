@@ -359,7 +359,11 @@ export function tickExpeditionsSeason(
   s: WorldState, r: RngLike, ctx: EmpireCtx,
 ) {
   for (const expedition of [...(s.expeditions ?? [])]) {
-    if (expedition.phase !== "out" && expedition.phase !== "return") continue;
+    if (expedition.phase !== "out" && expedition.phase !== "return") {
+      // ended expeditions keep their story, not live member rolls
+      if (expedition.memberIds.length) expedition.memberIds = [];
+      continue;
+    }
     const home = ctx.tribeById(s, expedition.fromTribeId);
     const members = expedition.memberIds
       .map((id) => s.residents.find((p) => p.id === id))
@@ -633,15 +637,14 @@ function dispatchMigrants(
   s: WorldState, r: RngLike, ctx: EmpireCtx, ship: Ship, home: Tribe,
   site: { x: number; y: number },
 ) {
-  const members = ctx.members(s, home.id)
+  const pool = ctx.members(s, home.id)
     .filter((p) => p.age >= 15 && p.age <= 52 && !p.armyId && !p.shipId &&
-      p.id !== home.leaderId && p.preg === 0)
-    .sort((a, b) => {
-      const score = (p: Resident) =>
-        (p.pers?.curious ?? 50) * 0.4 + (p.pers?.brave ?? 50) * 0.36 +
-        ((p.rank ?? 50) < 42 ? 16 : 0) + r.range(0, 9);
-      return score(b) - score(a);
-    });
+      p.id !== home.leaderId && p.preg === 0);
+  const scores = new Map(pool.map((p) => [p.id,
+    (p.pers?.curious ?? 50) * 0.4 + (p.pers?.brave ?? 50) * 0.36 +
+    ((p.rank ?? 50) < 42 ? 16 : 0) + r.range(0, 9)]));
+  const members = pool.sort((a, b) =>
+    (scores.get(b.id) ?? 0) - (scores.get(a.id) ?? 0));
   const migrants: Resident[] = [];
   let people = 0;
   const want = clamp(ship.capacity * 0.32, 46, 190);

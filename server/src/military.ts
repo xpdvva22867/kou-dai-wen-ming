@@ -90,16 +90,15 @@ function recruit(
   s: WorldState, r: RngLike, ctx: EmpireCtx, nation: Nation,
   tribe: Tribe, wantPeople: number, kind: ArmyKind,
 ): Resident[] {
-  const candidates = ctx.members(s, tribe.id)
+  const pool = ctx.members(s, tribe.id)
     .filter((p) => p.age >= 17 && p.age <= 52 && !p.armyId && !p.shipId &&
       p.id !== tribe.leaderId && p.id !== nation.rulerId &&
-      p.job !== "official" && p.preg === 0)
-    .sort((a, b) => {
-      const score = (p: Resident) =>
-        (p.job === "soldier" ? 40 : 0) + (p.job === "hunter" ? 18 : 0) +
-        (p.pers?.brave ?? 50) * 0.4 + p.skills.hunt * 0.3 + r.range(0, 8);
-      return score(b) - score(a);
-    });
+      p.job !== "official" && p.preg === 0);
+  const scores = new Map(pool.map((p) => [p.id,
+    (p.job === "soldier" ? 40 : 0) + (p.job === "hunter" ? 18 : 0) +
+    (p.pers?.brave ?? 50) * 0.4 + p.skills.hunt * 0.3 + r.range(0, 8)]));
+  const candidates = pool.sort((a, b) =>
+    (scores.get(b.id) ?? 0) - (scores.get(a.id) ?? 0));
   const taken: Resident[] = [];
   let people = 0;
   for (const p of candidates) {
