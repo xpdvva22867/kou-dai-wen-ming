@@ -4080,9 +4080,9 @@ export function advanceSeasons(s: WorldState, seasons: number): void {
   ensureResidentLayer(s);
   const r = new Rng(s.rng);
   const capped = Math.max(1, Math.min(2000, Math.round(seasons)));
-  const startedAt = performance.now();
+  const startedAt = Date.now();
   for (let i = 0; i < capped; i++) {
-    const seasonStarted = performance.now();
+    const seasonStarted = Date.now();
     tickResidentsSeason(s, r);
     s.seasonCount++;
     s.season++;
@@ -4093,7 +4093,7 @@ export function advanceSeasons(s: WorldState, seasons: number): void {
       invalidateResidentIndex(s);
     }
     const st = ensureStats(s);
-    const ms = performance.now() - seasonStarted;
+    const ms = Date.now() - seasonStarted;
     st.lastSeasonMs = Math.round(ms * 10) / 10;
     st.seasonsTimed++;
     st.avgSeasonMs = Math.round(
@@ -4101,7 +4101,7 @@ export function advanceSeasons(s: WorldState, seasons: number): void {
   }
   const st = ensureStats(s);
   st.lastAdvanceSeasons = capped;
-  st.lastAdvanceMs = Math.round(performance.now() - startedAt);
+  st.lastAdvanceMs = Math.round(Date.now() - startedAt);
   s.rng = r.s;
 }
 
